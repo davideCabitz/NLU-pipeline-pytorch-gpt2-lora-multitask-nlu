@@ -1,9 +1,107 @@
-# This file is used to run your functions and print the results
-# Please write your fuctions or classes in the functions.py
+"""Part 1.A: GPT-2 trained from scratch on Penn Treebank, baseline (step 0 of the spec: learning rate).
 
-# Import everything from functions.py file
-from functions import *
+Usage (from this folder, or with the path to this file):
+  python main.py --smoke
+      CPU correctness checks + 1 epoch on a tiny subset
+  python main.py --seeds 100 --exp s0_screen
+      screening: the full step-0 learning-rate grid (LR_GRID), 1 seed each (dev PPL only)
+  python main.py --lr 3e-4 1e-3 --seeds 0 1 2 --exp s0_confirm
+      comparison of a shortlist (example values) with 3 seeds NOT used in the screening (dev PPL only)
+  python main.py --load bin/<run name>.pt
+      dev and test PPL of a saved model chosen on dev, written to logs/eval_<run name>.json
+
+Every run writes logs/<run name>.json and saves its best weights to bin/<run name>.pt, both
+relative to the folder Python is started from (e.g. /kaggle/working on Kaggle). Run names do not
+include every setting (e.g. batch size, patience), so use a different --exp for each phase:
+a run with the same name overwrites the earlier log.
+"""
+import argparse
+
+import torch
+
+from functions import evaluate_checkpoint, run_experiment, run_smoke, summarise
+from utils import DEFAULT_DATA_DIR, load_ptb, load_tokenizer
+
+# Step-0 learning-rate grid (spec: find a suitable learning rate, all else fixed).
+LR_GRID = [1e-4, 3e-4, 1e-3, 3e-3, 1e-2]
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Part 1.A: GPT-2 from scratch on Penn Treebank (baseline).")
+    # Default: the step-0 grid, log-spaced (each value about 3x the previous) around 1e-3, the usual
+    # AdamW default. For the later steps, pass the chosen learning rate, e.g. --lr 1e-3.
+    parser.add_argument("--lr", type=float, nargs="+", default=LR_GRID,
+                        help="learning rate(s), one run per value and seed (default: the step-0 grid "
+                             f"{' '.join(f'{lr:g}' for lr in LR_GRID)})")
+    parser.add_argument("--seeds", type=int, nargs="+", default=[0], help="seed(s), one run per value")
+    # Model size: the lab baseline values (step 1 of the spec changes them one at a time)
+    parser.add_argument("--d_model", type=int, default=20)
+    parser.add_argument("--n_heads", type=int, default=1)
+    parser.add_argument("--num_layers", type=int, default=1)
+    parser.add_argument("--ff_dim", type=int, default=20)
+    parser.add_argument("--pos_emb_size", type=int, default=1024)
+    # Training setup: the lab values
+    parser.add_argument("--train_batch_size", type=int, default=8)
+    parser.add_argument("--eval_batch_size", type=int, default=16)
+    parser.add_argument("--epochs", type=int, default=100, help="maximum number of epochs")
+    parser.add_argument("--patience", type=int, default=3,
+                        help="early stopping: number of epochs without a dev PPL improvement")
+    # What to do
+    parser.add_argument("--exp", default="baseline", help="experiment name, the prefix of every run name")
+    parser.add_argument("--test", action="store_true",
+                        help="also score the test set (only for configurations already chosen on dev)")
+    parser.add_argument("--load", help="score this saved checkpoint on dev and test instead of training")
+    parser.add_argument("--smoke", action="store_true",
+                        help="CPU correctness checks + 1 epoch on a tiny subset; keeps no files")
+    # Where things are
+    parser.add_argument("--data_dir", default=DEFAULT_DATA_DIR, help="folder with the three PTB files")
+    parser.add_argument("--log_dir", default="logs", help="where the JSON run logs are written")
+    parser.add_argument("--bin_dir", default="bin", help="where the best weights of every run are saved")
+    parser.add_argument("--no_save", action="store_true", help="do not save the weights")
+    parser.add_argument("--device", default=None, help="default: cuda:0 if available, otherwise cpu")
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    if args.smoke:
+        device = "cpu"
+    else:
+        device = args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
+
+    tokenizer = load_tokenizer()
+    splits = load_ptb(args.data_dir)
+
+    if args.load:
+        result = evaluate_checkpoint(args.load, splits, tokenizer, device, log_dir=args.log_dir)
+        print(f"{args.load}: lr {result['config']['lr']:g} | seed {result['seed']} | best epoch {result['best_epoch']}"
+              f" | dev PPL {result['dev_ppl']:.2f} | test PPL {result['test_ppl']:.2f} | log {result['log']}")
+        return
+
+    base_cfg = {
+        "exp": args.exp,
+        "d_model": args.d_model, "n_heads": args.n_heads, "num_layers": args.num_layers, "ff_dim": args.ff_dim,
+        "pos_emb_size": args.pos_emb_size,
+        "train_batch_size": args.train_batch_size, "eval_batch_size": args.eval_batch_size,
+        "epochs": args.epochs, "patience": args.patience,
+        "optimizer": "AdamW", "weight_decay": 0.01,   # PyTorch's AdamW default, as in the lab
+        "dropout": None, "weight_tying": False,       # baseline: no dropout layers, no weight tying
+    }
+
+    if args.smoke:
+        run_smoke(dict(base_cfg, lr=args.lr[0]), splits, tokenizer)
+        return
+
+    # Seeds are the outer loop: if a session is cut short, the learning rates differ by at most one
+    # finished seed, instead of the last learning rates having none.
+    records = []
+    for seed in args.seeds:
+        for lr in args.lr:
+            records.append(run_experiment(dict(base_cfg, lr=lr), seed, splits, tokenizer, device,
+                                          log_dir=args.log_dir, bin_dir=None if args.no_save else args.bin_dir,
+                                          eval_test=args.test))
+    summarise(records)
+
 
 if __name__ == "__main__":
-    #Wrtite the code to load the datasets and to run your functions
-    # Print the results
+    main()
