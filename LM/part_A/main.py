@@ -16,25 +16,30 @@ include every setting (e.g. batch size, patience), so use a different --exp for 
 a run with the same name overwrites the earlier log.
 """
 import argparse
+import sys
 
 import torch
 
+sys.dont_write_bytecode = True  # set before the local imports: no __pycache__ in part_A
 from functions import evaluate_checkpoint, run_experiment, run_smoke, summarise
 from utils import DEFAULT_DATA_DIR, load_ptb, load_tokenizer
 
-# Step-0 learning-rate grid (spec: find a suitable learning rate, all else fixed).
-LR_GRID = [1e-4, 3e-4, 1e-3, 3e-3, 1e-2]
+LR_GRID = [1e-4, 3e-4, 1e-3, 3e-3, 1e-2]  # spec step 0; log-spaced (x~3) around AdamW's usual 1e-3
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
+    """Read the command-line options.
+
+    Returns:
+        The parsed options (see the help text of each one).
+    """
     parser = argparse.ArgumentParser(description="Part 1.A: GPT-2 from scratch on Penn Treebank (baseline).")
-    # Default: the step-0 grid, log-spaced (each value about 3x the previous) around 1e-3, the usual
-    # AdamW default. For the later steps, pass the chosen learning rate, e.g. --lr 1e-3.
+    # Without --lr the whole step-0 grid runs; later steps must pass the chosen LR, e.g. --lr 3e-3.
     parser.add_argument("--lr", type=float, nargs="+", default=LR_GRID,
                         help="learning rate(s), one run per value and seed (default: the step-0 grid "
                              f"{' '.join(f'{lr:g}' for lr in LR_GRID)})")
     parser.add_argument("--seeds", type=int, nargs="+", default=[0], help="seed(s), one run per value")
-    # Model size: the lab baseline values (step 1 of the spec changes them one at a time)
+    # Model size: the lab baseline values (spec step 1 changes them one at a time)
     parser.add_argument("--d_model", type=int, default=20)
     parser.add_argument("--n_heads", type=int, default=1)
     parser.add_argument("--num_layers", type=int, default=1)
@@ -62,7 +67,8 @@ def parse_args():
     return parser.parse_args()
 
 
-def main():
+def main() -> None:
+    """Do what the options ask: --smoke checks, --load scoring, or one training run per seed and LR."""
     args = parse_args()
     if args.smoke:
         device = "cpu"
@@ -92,8 +98,8 @@ def main():
         run_smoke(dict(base_cfg, lr=args.lr[0]), splits, tokenizer)
         return
 
-    # Seeds are the outer loop: if a session is cut short, the learning rates differ by at most one
-    # finished seed, instead of the last learning rates having none.
+    # Seeds are the outer loop: if a session is cut short, every LR has the same finished seeds
+    # give or take one, instead of the last LRs having none.
     records = []
     for seed in args.seeds:
         for lr in args.lr:
