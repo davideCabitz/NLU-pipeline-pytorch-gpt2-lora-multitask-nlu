@@ -142,16 +142,14 @@ class GPT2(nn.Module):
         vocab_size: int,
         slots_size: int,
         n_intents: int,
-        pos_emb_size: int = 1024,
-        d_model: int = 768,
-        n_heads: int = 12,
-        num_layers: int = 12,
-        ff_dim: int = 3072,
-        out_dropout: float = 0.0,
+        pos_emb_size: int,
+        d_model: int,
+        n_heads: int,
+        num_layers: int,
+        ff_dim: int,
+        out_dropout: float,
     ) -> None:
         """Create the layers and the causal mask.
-
-        The size defaults are GPT-2's; the baseline overrides them with much smaller values.
 
         Args:
             vocab_size: Number of words in the vocabulary (pad, unk and cls included).

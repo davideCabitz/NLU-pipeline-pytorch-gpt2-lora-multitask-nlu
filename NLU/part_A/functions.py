@@ -1,10 +1,11 @@
-"""Training, evaluation, logging and correctness checks for Part 2.A (GPT-2 from scratch on ATIS).
+"""Training, evaluation, slot scoring, logging and correctness checks for Part 2.A (GPT-2 from scratch on ATIS).
 
 Main pieces:
 - set_seed, init_weights, check_init, build_model: every run creates its model the same way;
-- train_loop, eval_loop, decode, score: joint loss; slot F1 with conll (word level), intent accuracy;
-- run_experiment: one training run with early stopping on dev slot F1, logged to JSON, best model saved;
-- evaluate_checkpoint: score a saved model on dev and test, and log the result;
+- conll_evaluate and its helpers: the course's slot F1 scorer (conlleval), moved here from the labs' conll.py;
+- train_loop, eval_loop, decode, score: joint loss; slot F1 at word level, intent accuracy;
+- run_experiment: one training run with early stopping on dev slot F1, logged to JSON, best weights saved;
+- evaluate_checkpoint: score saved weights on dev and test, and log the result;
 - summarise: one line per configuration, mean +- std over its seeds, diverged configurations last;
 - run_sanity_checks, run_smoke: CPU checks that the pipeline is correct (`main.py --smoke`).
 The training and evaluation loops are adapted from lab 05 (05_intent_and_slot_filling.ipynb).
@@ -14,6 +15,7 @@ import math
 import os
 import platform
 import random
+import re
 import statistics
 import tempfile
 import time
@@ -27,7 +29,6 @@ import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader
 
-from conll import evaluate
 from model import GPT2
 from utils import (CLS, PAD, PAD_TOKEN, UNK, Batch, Example, IntentsAndSlots, Lang, build_datasets, collate_fn,
                    get_loaders, make_loader)
@@ -40,6 +41,7 @@ MODEL_KEYS = ("pos_emb_size", "d_model", "n_heads", "num_layers", "ff_dim", "out
 RELOAD_TOL = 0.0025
 
 Criteria = tuple[nn.CrossEntropyLoss, nn.CrossEntropyLoss]  # (slot loss, intent loss), from make_criteria
+Tagged = list[tuple[str, ...]]  # one utterance for conll: (word, label) per word; (word, gold, predicted) once aligned
 
 
 # --------------------------------------------------------------------------- model creation
@@ -106,6 +108,9 @@ def vocab_sizes(lang: Lang) -> tuple[int, int, int]:
 def build_model(cfg: dict, lang: Lang, device: str) -> GPT2:
     """Create a GPT2 from the config, initialise it as in the lab and check the initialisation.
 
+    The Linear layers are initialised after the move to device, so they draw from that device's random
+    generator: the same seed gives other starting weights on CPU than on a GPU.
+
     Args:
         cfg: Run config; its MODEL_KEYS entries go to the GPT2 constructor.
         lang: The vocabularies (they fix the sizes of the embedding and output layers).
@@ -123,18 +128,16 @@ def build_model(cfg: dict, lang: Lang, device: str) -> GPT2:
     return model
 
 
-def count_params(model: nn.Module) -> tuple[int, int]:
-    """Count the model's parameters.
+def count_params(model: nn.Module) -> int:
+    """Count the model's parameters; all of them are trained.
 
     Args:
         model: The model.
 
     Returns:
-        (total, trainable) parameter counts.
+        The number of parameters.
     """
-    total = sum(p.numel() for p in model.parameters())
-    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    return total, trainable
+    return sum(p.numel() for p in model.parameters())
 
 
 def expected_param_count(cfg: dict, vocab_size: int, slots_size: int, n_intents: int) -> int:
@@ -156,6 +159,224 @@ def expected_param_count(cfg: dict, vocab_size: int, slots_size: int, n_intents:
     layer_norms = 2 * (2 * d)                                  # ln1 and ln2: weight + bias
     output = 2 * d + (d * slots_size + slots_size) + (d * n_intents + n_intents)  # ln_f + slot_out + intent_out
     return embeddings + cfg["num_layers"] * (attention + feed_forward + layer_norms) + output
+
+
+# --------------------------------------------------------------------------- slot F1 scorer (conll)
+# The course's conll.py (a modified https://pypi.org/project/conlleval/), moved here; its scoring rules are
+# unchanged. Renamed to be clear in this file (its score would clash with score below): stats, evaluate, score,
+# summarize -> conll_counts, conll_evaluate, precision_recall_f1, conll_summary. Dropped as unused: the
+# token-level counts (computed, never returned) and the two functions that read labels from a file
+# (read_corpus_conll, get_chunks).
+
+def conll_counts() -> dict[str, int]:
+    """Return a new chunk counter, all zeros.
+
+    Returns:
+        {"cor": correct chunks, "hyp": predicted chunks, "ref": gold chunks}.
+    """
+    return {"cor": 0, "hyp": 0, "ref": 0}
+
+
+def conll_evaluate(ref: list[Tagged], hyp: list[Tagged], otag: str = "O") -> dict[str, dict[str, float]]:
+    """Score predicted slot labels against the gold ones, chunk by chunk, as conlleval does.
+
+    A chunk is one slot value, e.g. "new york" as toloc.city_name. A predicted chunk is correct only
+    if a gold chunk has the same first word, the same last word and the same label.
+
+    Args:
+        ref: Gold labels: per utterance, a list of (word, gold label).
+        hyp: Predicted labels: per utterance, a list of (word, predicted label), aligned with ref.
+        otag: Label of the words outside every chunk.
+
+    Returns:
+        Precision "p", recall "r", F1 "f" and gold count "s" for each slot label, and for all chunks
+        together (micro average) under "total".
+
+    Raises:
+        ValueError: If ref and hyp differ in number of utterances or of words.
+    """
+    return conlleval(align_hyp(ref, hyp), otag=otag)
+
+
+def align_hyp(ref: list[Tagged], hyp: list[Tagged]) -> list[Tagged]:
+    """Join the gold and the predicted label of every word.
+
+    Args:
+        ref: Gold labels: per utterance, a list of (word, gold label).
+        hyp: Predicted labels: per utterance, a list of (word, predicted label).
+
+    Returns:
+        Per utterance, a list of (word, gold label, predicted label).
+
+    Raises:
+        ValueError: If ref and hyp differ in number of utterances or of words.
+    """
+    if len(ref) != len(hyp):
+        raise ValueError(f"Size Mismatch: ref: {len(ref)} & hyp: {len(hyp)}")
+    out = []
+    for ref_utterance, hyp_utterance in zip(ref, hyp):
+        if len(ref_utterance) != len(hyp_utterance):
+            raise ValueError(f"Size Mismatch: ref: {len(ref_utterance)} & hyp: {len(hyp_utterance)}")
+        out.append([(*r, h[-1]) for r, h in zip(ref_utterance, hyp_utterance)])  # predicted label appended last
+    return out
+
+
+def conlleval(data: list[Tagged], otag: str = "O") -> dict[str, dict[str, float]]:
+    """Count the correct, predicted and gold chunks, over all labels and per label, and score them.
+
+    Args:
+        data: Per utterance, a list of (word, gold label, predicted label), from align_hyp.
+        otag: Label of the words outside every chunk.
+
+    Returns:
+        The scores, as described in conll_evaluate.
+    """
+    seg = conll_counts()  # counts over all chunks
+    per_label = {}        # counts of each label's chunks
+
+    for utterance in data:
+        prev_ref = otag      # previous gold label
+        prev_hyp = otag      # previous predicted label
+        prev_ref_iob = None  # previous gold IOB prefix
+        prev_hyp_iob = None  # previous predicted IOB prefix
+        in_correct = False   # the chunk being read is correct so far
+
+        for token in utterance:
+            hyp_iob, hyp = parse_iob(token[-1])
+            ref_iob, ref = parse_iob(token[-2])
+
+            ref_e = is_eoc(ref, ref_iob, prev_ref, prev_ref_iob, otag)
+            hyp_e = is_eoc(hyp, hyp_iob, prev_hyp, prev_hyp_iob, otag)
+            ref_b = is_boc(ref, ref_iob, prev_ref, prev_ref_iob, otag)
+            hyp_b = is_boc(hyp, hyp_iob, prev_hyp, prev_hyp_iob, otag)
+
+            if not per_label.get(ref) and ref:
+                per_label[ref] = conll_counts()
+            if not per_label.get(hyp) and hyp:
+                per_label[hyp] = conll_counts()
+
+            if in_correct:
+                if ref_e and hyp_e and prev_hyp == prev_ref:  # both chunks ended at the previous word, same label
+                    in_correct = False
+                    seg["cor"] += 1
+                    per_label[prev_ref]["cor"] += 1
+                elif ref_e != hyp_e or hyp != ref:            # the boundaries or the labels differ
+                    in_correct = False
+
+            if ref_b and hyp_b and hyp == ref:                # both chunks begin here, same label
+                in_correct = True
+
+            if ref_b:
+                seg["ref"] += 1
+                per_label[ref]["ref"] += 1
+            if hyp_b:
+                seg["hyp"] += 1
+                per_label[hyp]["hyp"] += 1
+
+            prev_ref, prev_hyp, prev_ref_iob, prev_hyp_iob = ref, hyp, ref_iob, hyp_iob
+
+        if in_correct:  # a chunk still open at the last word ends with the utterance
+            seg["cor"] += 1
+            per_label[prev_ref]["cor"] += 1
+
+    return conll_summary(seg, per_label)
+
+
+def parse_iob(t: str) -> tuple[str, str | None]:
+    """Split a label into its IOB prefix and its slot name.
+
+    Args:
+        t: A label, e.g. "B-fromloc.city_name" or "O".
+
+    Returns:
+        (prefix, slot name), e.g. ("B", "fromloc.city_name"); a label without "-" gives (label, None).
+    """
+    m = re.match(r"^([^-]*)-(.*)$", t)
+    return m.groups() if m else (t, None)
+
+
+def is_boc(lbl: str | None, iob: str, prev_lbl: str | None, prev_iob: str | None, otag: str = "O") -> bool:
+    """Tell whether a chunk begins at this word.
+
+    The rules also cover the IOBE and BILOU tag schemes. ATIS uses IOB, where a chunk begins at a B
+    tag, at an I tag after O, and wherever the slot name changes (except at O).
+
+    Args:
+        lbl: Slot name of this word (None for O).
+        iob: IOB prefix of this word.
+        prev_lbl: Slot name of the previous word (otag before the first word).
+        prev_iob: IOB prefix of the previous word (None before the first word).
+        otag: Label of the words outside every chunk.
+
+    Returns:
+        True if a chunk begins at this word.
+    """
+    boc = False
+    boc = True if iob in ["B", "S", "U"] else boc
+    boc = True if iob in ["E", "L"] and prev_iob in ["E", "L", "S", otag] else boc
+    boc = True if iob == "I" and prev_iob in ["S", "L", "E", otag] else boc
+    boc = True if lbl != prev_lbl and iob != otag and iob != "." else boc
+    boc = True if iob in ["[", "]"] else boc  # these chunks are assumed to have length 1
+    return boc
+
+
+def is_eoc(lbl: str | None, iob: str, prev_lbl: str | None, prev_iob: str | None, otag: str = "O") -> bool:
+    """Tell whether the chunk of the previous word, if any, ended there.
+
+    The rules also cover the IOBE and BILOU tag schemes. ATIS uses IOB, where a chunk ends before a B
+    tag, before an O tag, and wherever the slot name changes.
+
+    Args:
+        lbl: Slot name of this word (None for O).
+        iob: IOB prefix of this word.
+        prev_lbl: Slot name of the previous word (otag before the first word).
+        prev_iob: IOB prefix of the previous word (None before the first word).
+        otag: Label of the words outside every chunk.
+
+    Returns:
+        True if a chunk ended at the previous word.
+    """
+    eoc = False
+    eoc = True if iob in ["E", "L", "S", "U"] else eoc
+    eoc = True if iob == "B" and prev_iob in ["B", "I"] else eoc
+    eoc = True if iob in ["S", "U"] and prev_iob in ["B", "I"] else eoc
+    eoc = True if iob == otag and prev_iob in ["B", "I"] else eoc
+    eoc = True if lbl != prev_lbl and iob != otag and prev_iob != "." else eoc
+    eoc = True if iob in ["[", "]"] else eoc  # these chunks are assumed to have length 1
+    return eoc
+
+
+def precision_recall_f1(cor_cnt: int, hyp_cnt: int, ref_cnt: int) -> dict[str, float]:
+    """Turn chunk counts into precision, recall and F1.
+
+    Args:
+        cor_cnt: Correct chunks.
+        hyp_cnt: Predicted chunks.
+        ref_cnt: Gold chunks.
+
+    Returns:
+        {"p": precision, "r": recall, "f": F1, "s": ref_cnt}. With no predicted chunk precision is 1
+        (conlleval's convention); with no gold chunk recall is 0.
+    """
+    p = 1 if hyp_cnt == 0 else cor_cnt / hyp_cnt
+    r = 0 if ref_cnt == 0 else cor_cnt / ref_cnt
+    f = 0 if p + r == 0 else (2 * p * r) / (p + r)
+    return {"p": p, "r": r, "f": f, "s": ref_cnt}
+
+
+def conll_summary(seg: dict[str, int], per_label: dict[str, dict[str, int]]) -> dict[str, dict[str, float]]:
+    """Score each slot label, and all chunks together.
+
+    Args:
+        seg: Counts over all chunks.
+        per_label: Counts of each label's chunks.
+
+    Returns:
+        {label: scores, ..., "total": scores over all chunks (micro average)}, from precision_recall_f1.
+    """
+    scores = {label: precision_recall_f1(c["cor"], c["hyp"], c["ref"]) for label, c in per_label.items()}
+    scores["total"] = precision_recall_f1(seg["cor"], seg["hyp"], seg["ref"])
+    return scores
 
 
 # --------------------------------------------------------------------------- loss, training, evaluation
@@ -305,7 +526,7 @@ def score(dataset: IntentsAndSlots, intents: list[str], slots: list[list[str]]) 
         assert len(pred) == len(words), "not one predicted slot label per word"
         ref.append(list(zip(words, gold)))
         hyp.append(list(zip(words, pred)))
-    total = evaluate(ref, hyp)["total"]                        # micro scores over all slots
+    total = conll_evaluate(ref, hyp)["total"]                  # micro scores over all slots
     accuracy = sum(p == g for p, g in zip(intents, dataset.intents)) / len(dataset)
     return {"slot_f1": total["f"], "slot_precision": total["p"], "slot_recall": total["r"], "intent_acc": accuracy}
 
@@ -356,7 +577,7 @@ def run_group(cfg: dict) -> str:
         cfg: Run config.
 
     Returns:
-        E.g. "s0_screen_lr0.001_d20_h1_l1_ff20_do0". Batch size, patience etc. are not in it.
+        E.g. "final_lr0.01_d20_h1_l1_ff20_do0". Batch size, patience etc. are not in it.
     """
     return (f"{cfg['exp']}_lr{cfg['lr']:g}_d{cfg['d_model']}_h{cfg['n_heads']}"
             f"_l{cfg['num_layers']}_ff{cfg['ff_dim']}_do{cfg['out_dropout']:g}")
@@ -440,8 +661,8 @@ def test_fields(result: dict) -> dict:
 
     Returns:
         test_slot_f1, test_slot_precision, test_slot_recall, test_intent_acc, test_loss, and
-        test_predictions: every test prediction, kept for paired tests between two fixed models
-        (PROTOCOL.md §6: bootstrap over utterances for slot F1, McNemar for intent accuracy).
+        test_predictions: every test prediction, kept so that two fixed models can be compared
+        utterance by utterance (paired tests: bootstrap for slot F1, McNemar for intent accuracy).
     """
     return {"test_slot_f1": result["slot_f1"], "test_slot_precision": result["slot_precision"],
             "test_slot_recall": result["slot_recall"], "test_intent_acc": result["intent_acc"],
@@ -452,7 +673,7 @@ def evaluate_checkpoint(path: str, splits: dict[str, list[Example]], lang: Lang,
     """Rebuild a saved model, score it on dev and test, and log the result to log_dir/eval_<checkpoint>.json.
 
     Use it only on configurations already chosen on dev. The result is written to a log so that no
-    number ever has to be copied by hand (PROTOCOL.md §8).
+    number ever has to be copied by hand.
 
     Args:
         path: The .pt file written by save_checkpoint.
@@ -497,7 +718,7 @@ def evaluate_checkpoint(path: str, splits: dict[str, list[Example]], lang: Lang,
 # --------------------------------------------------------------------------- one experiment
 
 def run_experiment(cfg: dict, seed: int, splits: dict[str, list[Example]], lang: Lang, device: str, log_dir: str,
-                   bin_dir: str | None = None, eval_test: bool = False) -> dict:
+                   bin_dir: str, eval_test: bool) -> dict:
     """Train one model with early stopping on dev slot F1, go back to its best epoch, and log everything.
 
     - Every choice uses dev only: the best epoch is the one with the highest dev slot F1 (the
@@ -512,7 +733,7 @@ def run_experiment(cfg: dict, seed: int, splits: dict[str, list[Example]], lang:
         lang: The vocabularies.
         device: Device to train on.
         log_dir: Folder of the JSON log, log_dir/<run name>.json.
-        bin_dir: Folder of the best weights, bin_dir/<run name>.pt; None saves nothing.
+        bin_dir: Folder of the best weights, bin_dir/<run name>.pt.
         eval_test: Also score the test set; only for configurations already chosen on dev.
 
     Returns:
@@ -528,8 +749,8 @@ def run_experiment(cfg: dict, seed: int, splits: dict[str, list[Example]], lang:
     model = build_model(cfg, lang, device)
     optimizer = optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
     criteria = make_criteria()
-    n_total, n_trainable = count_params(model)
-    assert n_total == expected_param_count(cfg, *vocab_sizes(lang)), "the model is not the architecture we think it is"
+    n_params = count_params(model)
+    assert n_params == expected_param_count(cfg, *vocab_sizes(lang)), "the model is not the architecture we think it is"
 
     name = f"{run_group(cfg)}_seed{seed}"
     log_path = os.path.join(log_dir, name + ".json")
@@ -537,7 +758,7 @@ def run_experiment(cfg: dict, seed: int, splits: dict[str, list[Example]], lang:
     record = {
         "run_name": name, "run_group": run_group(cfg), "status": "running",
         "config": cfg, "seed": seed, "vocab_size": vocab_size, "slots_size": slots_size, "n_intents": n_intents,
-        "n_params_total": n_total, "n_params_trainable": n_trainable,
+        "n_params": n_params,
         "n_utterances": {split: len(dataset) for split, dataset in datasets.items()},
         "environment": environment_info(device), "started_at": timestamp(),
         "history": [], "best_epoch": None, "best_dev_slot_f1": None, "best_dev_intent_acc": None,
@@ -545,7 +766,7 @@ def run_experiment(cfg: dict, seed: int, splits: dict[str, list[Example]], lang:
         "test_slot_f1": None, "test_slot_precision": None, "test_slot_recall": None, "test_intent_acc": None,
         "test_loss": None, "test_predictions": None, "checkpoint": None,
     }
-    print(f"\n=== {name} | {n_total:,} parameters ({n_trainable:,} trainable) | device {device}")
+    print(f"\n=== {name} | {n_params:,} parameters | device {device}")
 
     best_f1, best_state, patience, diverged = -1.0, None, cfg["patience"], False  # -1: epoch 1 is always an improvement
     start = time.time()
@@ -593,11 +814,10 @@ def run_experiment(cfg: dict, seed: int, splits: dict[str, list[Example]], lang:
                 f"restored weights do not reproduce the best dev {key}")
         if eval_test:
             record.update(test_fields(eval_loop(loaders["test"], criteria, model, device, lang)))
-        if bin_dir is not None:
-            record["checkpoint"] = os.path.join(bin_dir, name + ".pt")
-            best = {"best_epoch": record["best_epoch"], "best_dev_slot_f1": record["best_dev_slot_f1"],
-                    "best_dev_intent_acc": record["best_dev_intent_acc"]}
-            save_checkpoint(record["checkpoint"], cfg, seed, lang, best, best_state)
+        record["checkpoint"] = os.path.join(bin_dir, name + ".pt")
+        best = {"best_epoch": record["best_epoch"], "best_dev_slot_f1": record["best_dev_slot_f1"],
+                "best_dev_intent_acc": record["best_dev_intent_acc"]}
+        save_checkpoint(record["checkpoint"], cfg, seed, lang, best, best_state)
     record.update(wall_clock_s=round(time.time() - start, 1), finished_at=timestamp())
     write_json(log_path, record)
 
@@ -618,8 +838,7 @@ def summarise(records: list[dict]) -> list[dict]:
       intent accuracy, at the same epochs, is shown next to it. Mean +- sample std, in %.
     - A configuration where any seed diverged is DISQUALIFIED and listed last. Otherwise an
       unstable learning rate could rank well on the seeds that happened to survive.
-    - A configuration with a single seed is labelled "screening, n=1": not enough for a claim.
-    The pre-registered rule of each step (progress file) decides the winner; this table only shows the numbers.
+    The table only shows the numbers: the choice between configurations is made outside the code, on dev.
 
     Args:
         records: Run records from run_experiment, any number of seeds per configuration.
@@ -652,7 +871,7 @@ def summarise(records: list[dict]) -> list[dict]:
         finished = [r for r in runs if r["best_dev_slot_f1"] is not None]
         dev_f1 = [r["best_dev_slot_f1"] for r in finished]
         n_diverged = sum(r["status"] == "diverged" for r in runs)
-        rows.append({"configuration": group, "lr": runs[0]["config"]["lr"], "n_seeds": len(runs),
+        rows.append({"configuration": group, "n_seeds": len(runs),
                      "n_diverged": n_diverged, "disqualified": n_diverged > 0,
                      "mean_dev_slot_f1": statistics.mean(dev_f1) if dev_f1 else -math.inf, "dev_slot_f1": dev_f1,
                      "dev_intent_acc": [r["best_dev_intent_acc"] for r in finished],
@@ -661,16 +880,11 @@ def summarise(records: list[dict]) -> list[dict]:
     # disqualified configurations last (False sorts before True), then higher mean dev slot F1 first
     rows.sort(key=lambda row: (row["disqualified"], -row["mean_dev_slot_f1"]))
 
-    print("\n=== Summary, in % (dev decides; test only for runs launched with --test)")
+    print("\n=== Summary, in % (dev decides; test only for runs that scored it)")
     print(f"{'configuration':<46} {'seeds':>5} {'dev slot F1':>15} {'dev intent acc':>15} "
           f"{'test slot F1':>15} {'test intent acc':>15}   note")
     for row in rows:
-        if row["disqualified"]:
-            note = f"DISQUALIFIED: {row['n_diverged']}/{row['n_seeds']} seeds diverged"
-        elif row["n_seeds"] == 1:
-            note = "screening, n=1"
-        else:
-            note = ""
+        note = f"DISQUALIFIED: {row['n_diverged']}/{row['n_seeds']} seeds diverged" if row["disqualified"] else ""
         print(f"{row['configuration']:<46} {row['n_seeds']:>5} {mean_std(row['dev_slot_f1']):>15} "
               f"{mean_std(row['dev_intent_acc']):>15} {mean_std(row['test_slot_f1']):>15} "
               f"{mean_std(row['test_intent_acc']):>15}   {note}")
@@ -764,7 +978,7 @@ def check_model(cfg: dict, splits: dict[str, list[Example]], lang: Lang) -> None
     criteria = make_criteria()
 
     # 1. the parameter count matches the count worked out by hand
-    assert count_params(model)[0] == expected_param_count(cfg, *vocab_sizes(lang))
+    assert count_params(model) == expected_param_count(cfg, *vocab_sizes(lang))
 
     # 2. padding changes nothing: each utterance scored alone (no padding) = the same utterance in a padded batch.
     #    This also checks that the intent is read at the cls position, not at the end of the padded row.
@@ -947,8 +1161,8 @@ def run_smoke(cfg: dict, splits: dict[str, list[Example]], lang: Lang) -> None:
         Returns:
             A record with just the fields summarise reads.
         """
-        return {"run_group": group, "config": {"lr": 1e-3}, "status": status, "best_dev_slot_f1": f1,
-                "best_dev_intent_acc": f1, "test_slot_f1": None, "test_intent_acc": None}
+        return {"run_group": group, "status": status, "best_dev_slot_f1": f1, "best_dev_intent_acc": f1,
+                "test_slot_f1": None, "test_intent_acc": None}
 
     rows = summarise([fake("stable", "done", 0.80), fake("unstable", "done", 0.90), fake("unstable", "diverged", None)])
     assert [row["configuration"] for row in rows] == ["stable", "unstable"] and rows[1]["disqualified"]

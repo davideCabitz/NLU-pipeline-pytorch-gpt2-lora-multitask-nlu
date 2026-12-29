@@ -9,9 +9,8 @@ import os
 from collections import Counter
 
 import torch
-import torch.utils.data as data
 from sklearn.model_selection import train_test_split
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 
 PART_DIR = os.path.dirname(os.path.abspath(__file__))  # from this file's location: works from any folder
 DEFAULT_DATA_DIR = os.path.join(PART_DIR, "dataset", "ATIS")
@@ -19,7 +18,7 @@ DEFAULT_DATA_DIR = os.path.join(PART_DIR, "dataset", "ATIS")
 ATIS_FILES = {"train": "train.json", "test": "test.json"}  # ATIS has no official dev set
 SPLIT_SIZES = {"train": 4480, "dev": 498, "test": 893}     # checked on load: catches wrong files or a changed split
 DEV_PORTION = 0.10  # lab split: 10% of the official train set becomes dev
-SPLIT_SEED = 42     # lab split seed, fixed for every experiment (PROTOCOL.md §1)
+SPLIT_SEED = 42     # lab split seed, fixed for every experiment
 
 PAD_TOKEN = 0                       # id of padding, in the word and in the slot vocabulary
 PAD, UNK, CLS = "pad", "unk", "cls"
@@ -97,7 +96,7 @@ def load_atis(data_dir: str = DEFAULT_DATA_DIR) -> dict[str, list[Example]]:
 class Lang:
     """The three vocabularies: words, slot labels and intents to ids, and back."""
 
-    def __init__(self, words: list[str], intents: set[str], slots: set[str], cutoff: int = 0) -> None:
+    def __init__(self, words: list[str], intents: set[str], slots: set[str]) -> None:
         """Build the vocabularies.
 
         Word ids: pad 0, unk 1, cls 2, then the train words. Slot ids: pad 0, then the labels;
@@ -110,9 +109,8 @@ class Lang:
             words: Every word occurrence of the train split; dev and test words not in it become unk.
             intents: Every intent of train, dev and test.
             slots: Every slot label of train, dev and test.
-            cutoff: A word gets its own id only if it occurs more than cutoff times.
         """
-        self.word2id = self.w2id(words, cutoff)
+        self.word2id = self.w2id(words)
         self.slot2id = self.lab2id(slots, pad=True)
         self.slot2id[CLS] = PAD_TOKEN
         self.intent2id = self.lab2id(intents, pad=False)
@@ -121,12 +119,14 @@ class Lang:
         self.id2intent = {v: k for k, v in self.intent2id.items()}
 
     @staticmethod
-    def w2id(words: list[str], cutoff: int) -> dict[str, int]:
+    def w2id(words: list[str]) -> dict[str, int]:
         """Map the words to ids, after the reserved tokens.
+
+        Every train word gets its own id, as in the lab (cutoff 0). So the unk vector is never trained:
+        all the dev and test words never seen in train share it.
 
         Args:
             words: Every word occurrence of the train split.
-            cutoff: A word gets its own id only if it occurs more than cutoff times.
 
         Returns:
             {"pad": 0, "unk": 1, "cls": 2, word: id, ...}, words in order of first occurrence.
@@ -136,9 +136,8 @@ class Lang:
         """
         vocab = {PAD: PAD_TOKEN, UNK: 1, CLS: 2}
         assert not vocab.keys() & set(words), "a word is spelled like a reserved token"
-        for word, count in Counter(words).items():
-            if count > cutoff:
-                vocab[word] = len(vocab)
+        for word in dict.fromkeys(words):  # each distinct word once, in order of first occurrence
+            vocab[word] = len(vocab)
         return vocab
 
     @staticmethod
@@ -175,10 +174,10 @@ def build_lang(splits: dict[str, list[Example]]) -> Lang:
     corpus = splits["train"] + splits["dev"] + splits["test"]
     slots = {label for x in corpus for label in x["slots"].split()}
     intents = {x["intent"] for x in corpus}
-    return Lang(words, intents, slots, cutoff=0)
+    return Lang(words, intents, slots)
 
 
-class IntentsAndSlots(data.Dataset):
+class IntentsAndSlots(Dataset):
     """ATIS utterances as id sequences, each ending with the cls token.
 
     The cls token goes at the *end* because GPT-2 reads left to right (causal mask): only the last
