@@ -1,9 +1,4 @@
-"""Data loading and preprocessing for Part 2.A (joint intent classification and slot filling on ATIS).
-
-Adapted from lab 05 (05_intent_and_slot_filling.ipynb). This file only *defines* functions and
-classes: nothing is read or built when it is imported. main.py decides what to load and with
-which batch sizes.
-"""
+"""ATIS loading, vocabularies and batching for Part 2.A, adapted from lab 05 (05_intent_and_slot_filling.ipynb)."""
 import json
 import os
 from collections import Counter
@@ -12,19 +7,19 @@ import torch
 from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader, Dataset
 
-PART_DIR = os.path.dirname(os.path.abspath(__file__))  # from this file's location: works from any folder
+PART_DIR = os.path.dirname(os.path.abspath(__file__))  # not the working directory: main.py may run from any folder
 DEFAULT_DATA_DIR = os.path.join(PART_DIR, "dataset", "ATIS")
 
 ATIS_FILES = {"train": "train.json", "test": "test.json"}  # ATIS has no official dev set
-SPLIT_SIZES = {"train": 4480, "dev": 498, "test": 893}     # checked on load: catches wrong files or a changed split
+SPLIT_SIZES = {"train": 4480, "dev": 498, "test": 893}     # asserted on load: catches wrong files or a changed split
 DEV_PORTION = 0.10  # lab split: 10% of the official train set becomes dev
-SPLIT_SEED = 42     # lab split seed, fixed for every experiment
+SPLIT_SEED = 42     # lab split seed; fixed, so every run has the same dev set
 
 PAD_TOKEN = 0                       # id of padding, in the word and in the slot vocabulary
 PAD, UNK, CLS = "pad", "unk", "cls"
 
 Example = dict[str, str]         # one ATIS utterance: {"utterance": ..., "slots": ..., "intent": ...}
-Batch = dict[str, torch.Tensor]  # made by collate_fn
+Batch = dict[str, torch.Tensor]  # from collate_fn
 
 
 def load_data(path: str) -> list[Example]:
@@ -101,7 +96,7 @@ class Lang:
 
         Word ids: pad 0, unk 1, cls 2, then the train words. Slot ids: pad 0, then the labels;
         cls also gets id 0, so the loss ignores the slot of the cls token (it exists only for the intent).
-        Intent ids: the intents, no padding (every utterance has exactly one).
+        Intent ids: no padding, since every utterance has exactly one.
         Labels are sorted, so every process gives them the same ids. The lab uses Python sets, whose
         order changes from one process to the next: the same seed would then train a different model.
 
@@ -136,7 +131,7 @@ class Lang:
         """
         vocab = {PAD: PAD_TOKEN, UNK: 1, CLS: 2}
         assert not vocab.keys() & set(words), "a word is spelled like a reserved token"
-        for word in dict.fromkeys(words):  # each distinct word once, in order of first occurrence
+        for word in dict.fromkeys(words):  # distinct words in order of first occurrence: same ids in every process
             vocab[word] = len(vocab)
         return vocab
 
@@ -227,7 +222,7 @@ def collate_fn(batch: list[dict]) -> Batch:
     """Turn a list of utterances into one right-padded batch.
 
     Right padding is safe: with the causal mask a real token never sees the padding after it, and
-    the cls token is the last real token. The tensors stay on the CPU: the loops move them.
+    the cls token is the last real token.
 
     Args:
         batch: Items from IntentsAndSlots.
@@ -277,13 +272,13 @@ def make_loader(dataset: IntentsAndSlots, batch_size: int, shuffle: bool, seed: 
     Returns:
         A DataLoader that yields batches from collate_fn.
     """
-    generator = torch.Generator().manual_seed(seed) if shuffle else None  # repeatable: same seed, same batches
+    generator = torch.Generator().manual_seed(seed) if shuffle else None  # own generator: order depends on seed only
     return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, collate_fn=collate_fn, generator=generator)
 
 
 def get_loaders(datasets: dict[str, IntentsAndSlots], train_batch_size: int, eval_batch_size: int,
                 seed: int) -> dict[str, DataLoader]:
-    """Build the train, dev and test DataLoaders, as in the lab.
+    """Build the train, dev and test DataLoaders.
 
     Args:
         datasets: Dataset per split, from build_datasets.

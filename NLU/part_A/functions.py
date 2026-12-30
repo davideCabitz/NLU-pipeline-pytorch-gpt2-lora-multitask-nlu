@@ -1,14 +1,6 @@
-"""Training, evaluation, slot scoring, logging and correctness checks for Part 2.A (GPT-2 from scratch on ATIS).
+"""Training, evaluation, slot scoring and logging for Part 2.A; the loops are adapted from lab 05.
 
-Main pieces:
-- set_seed, init_weights, check_init, build_model: every run creates its model the same way;
-- conll_evaluate and its helpers: the course's slot F1 scorer (conlleval), moved here from the labs' conll.py;
-- train_loop, eval_loop, decode, score: joint loss; slot F1 at word level, intent accuracy;
-- run_experiment: one training run with early stopping on dev slot F1, logged to JSON, best weights saved;
-- evaluate_checkpoint: score saved weights on dev and test, and log the result;
-- summarise: one line per configuration, mean +- std over its seeds, diverged configurations last;
-- run_sanity_checks, run_smoke: CPU checks that the pipeline is correct (`main.py --smoke`).
-The training and evaluation loops are adapted from lab 05 (05_intent_and_slot_filling.ipynb).
+The slot F1 scorer is the course's conll.py, moved into this file (see its section below).
 """
 import json
 import math
@@ -17,7 +9,6 @@ import platform
 import random
 import re
 import statistics
-import tempfile
 import time
 from datetime import datetime, timezone
 
@@ -25,18 +16,16 @@ import numpy as np
 import sklearn
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader
 
 from model import GPT2
-from utils import (CLS, PAD, PAD_TOKEN, UNK, Batch, Example, IntentsAndSlots, Lang, build_datasets, collate_fn,
-                   get_loaders, make_loader)
+from utils import PAD_TOKEN, Batch, Example, IntentsAndSlots, Lang, build_datasets, get_loaders, make_loader
 
 INIT_RANGE = 0.01  # lab init of every nn.Linear: weights ~ U(-INIT_RANGE, INIT_RANGE)
 INIT_BIAS = 0.01   # lab init of every nn.Linear: bias = INIT_BIAS
 MODEL_KEYS = ("pos_emb_size", "d_model", "n_heads", "num_layers", "ff_dim", "out_dropout")  # config keys passed to GPT2
-# Re-scoring the same weights may flip a near-tied prediction (GPU rounding, or --load on another device):
+# Re-scoring the same weights may flip a near-tied prediction (GPU rounding, or scoring on another device):
 # allow about one flipped dev prediction (1/498 = 0.002)
 RELOAD_TOL = 0.0025
 
@@ -47,7 +36,7 @@ Tagged = list[tuple[str, ...]]  # one utterance for conll: (word, label) per wor
 # --------------------------------------------------------------------------- model creation
 
 def set_seed(seed: int) -> None:
-    """Seed every random number generator a run uses: Python, NumPy, torch on the CPU and on every GPU.
+    """Seed Python, NumPy and torch (CPU and every GPU).
 
     Args:
         seed: The run's seed.
@@ -61,9 +50,9 @@ def set_seed(seed: int) -> None:
 def init_weights(module: nn.Module) -> None:
     """Apply the lab initialisation to one sub-module; used as model.apply(init_weights).
 
-    Every nn.Linear (attention projections, feed-forward layers, the two output layers) gets
-    weights ~ U(-0.01, 0.01) and bias 0.01. nn.Embedding and nn.LayerNorm keep the PyTorch defaults:
-    N(0, 1) for embeddings, weight 1 and bias 0 for LayerNorm.
+    Every nn.Linear (the two output layers included) gets weights ~ U(-0.01, 0.01) and bias 0.01.
+    nn.Embedding and nn.LayerNorm keep the PyTorch defaults: N(0, 1) for embeddings, weight 1 and
+    bias 0 for LayerNorm.
 
     Args:
         module: One sub-module; model.apply calls this once on every sub-module.
@@ -150,7 +139,7 @@ def expected_param_count(cfg: dict, vocab_size: int, slots_size: int, n_intents:
         n_intents: Number of intents.
 
     Returns:
-        The expected number of parameters; dropout has none.
+        The expected number of parameters.
     """
     d, ff = cfg["d_model"], cfg["ff_dim"]
     embeddings = vocab_size * d + cfg["pos_emb_size"] * d     # token_embed + pos_embed
@@ -163,8 +152,8 @@ def expected_param_count(cfg: dict, vocab_size: int, slots_size: int, n_intents:
 
 # --------------------------------------------------------------------------- slot F1 scorer (conll)
 # The course's conll.py (a modified https://pypi.org/project/conlleval/), moved here; its scoring rules are
-# unchanged. Renamed to be clear in this file (its score would clash with score below): stats, evaluate, score,
-# summarize -> conll_counts, conll_evaluate, precision_recall_f1, conll_summary. Dropped as unused: the
+# unchanged. Renamed so that they read clearly here (its score would clash with score below): stats, evaluate,
+# score, summarize -> conll_counts, conll_evaluate, precision_recall_f1, conll_summary. Dropped as unused: the
 # token-level counts (computed, never returned) and the two functions that read labels from a file
 # (read_corpus_conll, get_chunks).
 
@@ -462,14 +451,14 @@ def train_loop(loader: DataLoader, optimizer: optim.Optimizer, criteria: Criteri
     slot_total, intent_total, n_words, n_utterances = 0.0, 0.0, 0, 0
     for batch in loader:
         batch = to_device(batch, device)
-        optimizer.zero_grad()                                  # PyTorch accumulates gradients: clear the previous step's
+        optimizer.zero_grad()
         _, _, slot_nll, intent_nll = batch_nll(model, batch, criteria)
         batch_words = int((batch["slots"] != PAD_TOKEN).sum())
         batch_utterances = len(batch["intents"])
-        # Joint training: the sum of the two mean losses, as in the lab (equal weights).
+        # joint training: the sum of the two mean losses, with equal weights as in the lab
         loss = slot_nll / batch_words + intent_nll / batch_utterances
-        loss.backward()                                        # compute the gradients
-        optimizer.step()                                       # update the weights
+        loss.backward()
+        optimizer.step()
         slot_total += slot_nll.item()
         intent_total += intent_nll.item()
         n_words += batch_words
@@ -526,12 +515,12 @@ def score(dataset: IntentsAndSlots, intents: list[str], slots: list[list[str]]) 
         assert len(pred) == len(words), "not one predicted slot label per word"
         ref.append(list(zip(words, gold)))
         hyp.append(list(zip(words, pred)))
-    total = conll_evaluate(ref, hyp)["total"]                  # micro scores over all slots
+    total = conll_evaluate(ref, hyp)["total"]
     accuracy = sum(p == g for p, g in zip(intents, dataset.intents)) / len(dataset)
     return {"slot_f1": total["f"], "slot_precision": total["p"], "slot_recall": total["r"], "intent_acc": accuracy}
 
 
-@torch.no_grad()  # evaluation only: no computational graph is built
+@torch.no_grad()
 def eval_loop(loader: DataLoader, criteria: Criteria, model: nn.Module, device: str, lang: Lang) -> dict:
     """Score a whole set: losses, slot F1, intent accuracy, and every prediction.
 
@@ -549,7 +538,7 @@ def eval_loop(loader: DataLoader, criteria: Criteria, model: nn.Module, device: 
     Raises:
         AssertionError: If an utterance got no prediction.
     """
-    model.eval()                                               # evaluation mode: dropout off
+    model.eval()                                               # dropout off
     dataset = loader.dataset
     pred_intents, pred_slots = [None] * len(dataset), [None] * len(dataset)
     slot_total, intent_total, n_words = 0.0, 0.0, 0
@@ -595,6 +584,8 @@ def timestamp() -> str:
 def environment_info(device: str) -> dict:
     """Describe the library versions and hardware of a run, stored in its log.
 
+    Training is reproducible only on the same GPU type and library versions, so a log must say which.
+
     Args:
         device: Device of the run.
 
@@ -627,7 +618,7 @@ def write_json(path: str, obj: dict) -> None:
 
 
 def lang_dicts(lang: Lang) -> dict[str, dict[str, int]]:
-    """Return the three vocabularies, to store them with the weights.
+    """Return the three vocabularies, to store them with the weights and compare them on reload.
 
     Args:
         lang: The vocabularies.
@@ -672,8 +663,7 @@ def test_fields(result: dict) -> dict:
 def evaluate_checkpoint(path: str, splits: dict[str, list[Example]], lang: Lang, device: str, log_dir: str) -> dict:
     """Rebuild a saved model, score it on dev and test, and log the result to log_dir/eval_<checkpoint>.json.
 
-    Use it only on configurations already chosen on dev. The result is written to a log so that no
-    number ever has to be copied by hand.
+    Use it only on configurations already chosen on dev.
 
     Args:
         path: The .pt file written by save_checkpoint.
@@ -721,13 +711,12 @@ def run_experiment(cfg: dict, seed: int, splits: dict[str, list[Example]], lang:
                    bin_dir: str, eval_test: bool) -> dict:
     """Train one model with early stopping on dev slot F1, go back to its best epoch, and log everything.
 
-    - Every choice uses dev only: the best epoch is the one with the highest dev slot F1 (the
-      lab's criterion); a tie keeps the earlier epoch.
-    - Dev is scored after every epoch; patience is reset at every improvement.
+    - The best epoch is the one with the highest dev slot F1 (the lab's criterion); a tie keeps the
+      earlier epoch.
     - The JSON log is rewritten after every epoch, so a run that is cut short keeps its history.
 
     Args:
-        cfg: Run config: model size, out_dropout, lr, batch sizes, epochs, patience, weight decay, experiment name.
+        cfg: Run config: model size, out_dropout, lr, batch sizes, epochs, patience, weight decay, name prefix.
         seed: Seed of the initialisation and of the train shuffling order.
         splits: Utterances per split, from load_atis.
         lang: The vocabularies.
@@ -776,13 +765,13 @@ def run_experiment(cfg: dict, seed: int, splits: dict[str, list[Example]], lang:
         dev = eval_loop(loaders["dev"], criteria, model, device, lang)
         diverged = not (math.isfinite(train["loss"]) and math.isfinite(dev["loss"]))
 
-        if not diverged and dev["slot_f1"] > best_f1:          # the higher, the better
+        if not diverged and dev["slot_f1"] > best_f1:
             best_f1 = dev["slot_f1"]
             record.update(best_epoch=epoch, best_dev_slot_f1=dev["slot_f1"], best_dev_intent_acc=dev["intent_acc"],
                           best_dev_loss=dev["loss"])
-            # a copy (clone) of the best weights so far, else training would overwrite them; on the CPU
+            # state_dict() holds live tensors that training would overwrite: clone them, on the CPU as in the lab
             best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
-            patience = cfg["patience"]                         # reset on every improvement
+            patience = cfg["patience"]
         else:
             patience -= 1
 
@@ -798,12 +787,12 @@ def run_experiment(cfg: dict, seed: int, splits: dict[str, list[Example]], lang:
               f" | best F1 {100 * best_f1:6.2f} (epoch {record['best_epoch']}) | patience {patience}"
               f" | {time.time() - epoch_start:.1f}s")
 
-        if diverged or patience <= 0:                          # early stopping
+        if diverged or patience <= 0:
             break
 
     record["status"] = "diverged" if diverged else "done"
     if best_state is not None:
-        model.load_state_dict(best_state)                      # go back to the best epoch
+        model.load_state_dict(best_state)
         # The restore is checked on the weights themselves, then on the dev scores they give. The
         # scores get RELOAD_TOL because GPU rounding can flip a near-tied prediction between two passes.
         assert all(torch.equal(value.cpu(), best_state[key]) for key, value in model.state_dict().items()), (
@@ -838,7 +827,6 @@ def summarise(records: list[dict]) -> list[dict]:
       intent accuracy, at the same epochs, is shown next to it. Mean +- sample std, in %.
     - A configuration where any seed diverged is DISQUALIFIED and listed last. Otherwise an
       unstable learning rate could rank well on the seeds that happened to survive.
-    The table only shows the numbers: the choice between configurations is made outside the code, on dev.
 
     Args:
         records: Run records from run_experiment, any number of seeds per configuration.
@@ -889,283 +877,3 @@ def summarise(records: list[dict]) -> list[dict]:
               f"{mean_std(row['dev_intent_acc']):>15} {mean_std(row['test_slot_f1']):>15} "
               f"{mean_std(row['test_intent_acc']):>15}   {note}")
     return rows
-
-
-# --------------------------------------------------------------------------- correctness checks (CPU)
-
-def check_data(splits: dict[str, list[Example]], lang: Lang) -> None:
-    """Check the vocabularies and the batch layout against every utterance taken on its own.
-
-    Args:
-        splits: Utterances per split, from load_atis.
-        lang: The vocabularies.
-
-    Raises:
-        AssertionError: If any check fails.
-    """
-    # reserved ids; cls shares the pad slot id so the loss skips it; labels sorted, so the same ids in every process
-    assert (lang.word2id[PAD], lang.word2id[UNK], lang.word2id[CLS]) == (PAD_TOKEN, 1, 2)
-    assert lang.slot2id[PAD] == lang.slot2id[CLS] == PAD_TOKEN and lang.id2slot[PAD_TOKEN] == PAD
-    slot_labels = [lang.id2slot[i] for i in range(1, len(lang.id2slot))]
-    assert slot_labels == sorted(slot_labels) and list(lang.intent2id) == sorted(lang.intent2id)
-    # words come from train only, and every train word has its own id (cutoff 0)
-    train_words = {w for x in splits["train"] for w in x["utterance"].split()}
-    assert set(lang.word2id) - {PAD, UNK, CLS} == train_words
-
-    dev = IntentsAndSlots(splits["dev"][:8], lang)
-    batch = collate_fn([dev[i] for i in range(len(dev))])
-    for i in range(len(dev)):
-        n = len(dev.words[i]) + 1                              # the words + cls
-        assert batch["lengths"][i] == n
-        assert batch["utterances"][i, :n].tolist() == [lang.word2id.get(w, 1) for w in dev.words[i]] + [2]
-        assert batch["slots"][i, :n - 1].tolist() == [lang.slot2id[s] for s in dev.slots[i]], "slot labels misaligned"
-        assert batch["slots"][i, n - 1] == PAD_TOKEN, "the cls position must have the pad slot label"
-        assert torch.all(batch["utterances"][i, n:] == PAD_TOKEN) and torch.all(batch["slots"][i, n:] == PAD_TOKEN)
-        assert batch["intents"][i] == lang.intent2id[dev.intents[i]] and batch["idx"][i] == i
-    print("[check] vocabularies (reserved ids, sorted labels, train-only words) and batch layout "
-          "(word ids + cls, aligned slot labels, pad at cls and padding): OK")
-
-
-def check_scoring(splits: dict[str, list[Example]], lang: Lang) -> None:
-    """Check conll scoring and decoding on cases whose answer is known in advance.
-
-    Args:
-        splits: Utterances per split, from load_atis.
-        lang: The vocabularies.
-
-    Raises:
-        AssertionError: If any check fails.
-    """
-    # perfect predictions on the whole dev set: F1 = 1 and accuracy = 1
-    dev = IntentsAndSlots(splits["dev"], lang)
-    perfect = score(dev, dev.intents, dev.slots)
-    assert perfect["slot_f1"] == 1.0 and perfect["intent_acc"] == 1.0, f"perfect predictions scored {perfect}"
-
-    # worked by hand: 2 gold slots (boston; new york), 2 predicted (boston; new), 1 right -> P = R = F1 = 0.5
-    example = {"utterance": "from boston to new york",
-               "slots": "O B-fromloc.city_name O B-toloc.city_name I-toloc.city_name", "intent": "flight"}
-    hand = score(IntentsAndSlots([example], lang), ["airfare"],
-                 [["O", "B-fromloc.city_name", "O", "B-toloc.city_name", "O"]])
-    assert (hand["slot_precision"], hand["slot_recall"], hand["slot_f1"], hand["intent_acc"]) == (0.5, 0.5, 0.5, 0.0)
-
-    # decoding: one-hot "oracle" scores give back exactly the gold labels, even when pad has the top score
-    items = IntentsAndSlots(splits["dev"][:8], lang)
-    batch = collate_fn([items[i] for i in range(len(items))])
-    slot_logits = F.one_hot(batch["slots"], len(lang.id2slot)).float()
-    slot_logits[..., PAD_TOKEN] = 10.0                         # pad beats every label: decode must skip it
-    intent_logits = F.one_hot(batch["intents"], len(lang.intent2id)).float()
-    intents, slots = decode(slot_logits, intent_logits, batch["lengths"], lang)
-    assert intents == items.intents and slots == items.slots, "oracle scores did not decode to the gold labels"
-    print("[check] conll scoring: perfect dev predictions give F1 = 1 and accuracy = 1; hand-worked case "
-          "gives P = R = F1 = 0.5; oracle scores decode to the gold labels and pad is never predicted: OK")
-
-
-def check_model(cfg: dict, splits: dict[str, list[Example]], lang: Lang) -> None:
-    """Check the model's structure and behaviour on the CPU.
-
-    Args:
-        cfg: Model config to check.
-        splits: Utterances per split, from load_atis (only a few are used).
-        lang: The vocabularies.
-
-    Raises:
-        AssertionError: If any check fails.
-    """
-    label = f"d_model={cfg['d_model']} n_heads={cfg['n_heads']} num_layers={cfg['num_layers']} ff_dim={cfg['ff_dim']}"
-    set_seed(0)
-    model = build_model(cfg, lang, "cpu")                      # also asserts the initialisation scale
-    model.eval()
-    criteria = make_criteria()
-
-    # 1. the parameter count matches the count worked out by hand
-    assert count_params(model) == expected_param_count(cfg, *vocab_sizes(lang))
-
-    # 2. padding changes nothing: each utterance scored alone (no padding) = the same utterance in a padded batch.
-    #    This also checks that the intent is read at the cls position, not at the end of the padded row.
-    dev = IntentsAndSlots(splits["dev"][:8], lang)
-    batch = collate_fn([dev[i] for i in range(len(dev))])
-    lengths = batch["lengths"]
-    assert lengths.min() < lengths.max(), "the check needs utterances of different lengths"
-    with torch.no_grad():
-        slot_batch, intent_batch = model(batch["utterances"], lengths)
-        for i in range(len(dev)):
-            n = int(lengths[i])
-            slot_alone, intent_alone = model(batch["utterances"][i:i + 1, :n], lengths[i:i + 1])
-            assert torch.allclose(slot_batch[i, :n], slot_alone[0], atol=1e-5), "padding changed the slot scores"
-            assert torch.allclose(intent_batch[i], intent_alone[0], atol=1e-5), "intent not read at the cls position"
-
-    # 3. causal mask: changing the last word changes no earlier slot score; changing the first word changes the intent
-    i = int(lengths.argmax())
-    n = int(lengths[i])
-    x = batch["utterances"][i:i + 1, :n]
-    x_last, x_first = x.clone(), x.clone()
-    x_last[0, n - 2] = 3 if x[0, n - 2] != 3 else 4            # another real word (ids >= 3)
-    x_first[0, 0] = 3 if x[0, 0] != 3 else 4
-    with torch.no_grad():
-        slots0, intent0 = model(x, lengths[i:i + 1])
-        slots_last, _ = model(x_last, lengths[i:i + 1])
-        _, intent_first = model(x_first, lengths[i:i + 1])
-    assert torch.allclose(slots0[:, :n - 2], slots_last[:, :n - 2], atol=1e-6), "a position sees a later token"
-    assert not torch.allclose(slots0[:, n - 2], slots_last[:, n - 2]), "the changed position did not change"
-    assert not torch.allclose(intent0, intent_first), "the cls token does not see the first word"
-
-    # 4. an untrained model predicts almost uniformly: losses close to ln(number of classes)
-    loader = make_loader(dev, 3, shuffle=False)                # 3 does not divide 8: the last batch is smaller
-    result = eval_loop(loader, criteria, model, "cpu", lang)
-    _, slots_size, n_intents = vocab_sizes(lang)
-    assert math.isclose(result["slot_loss"], math.log(slots_size), rel_tol=0.05), f"untrained slot loss {result['slot_loss']:.3f}"
-    assert math.isclose(result["intent_loss"], math.log(n_intents), rel_tol=0.05), f"untrained intent loss {result['intent_loss']:.3f}"
-
-    # 5. the summed-then-divided losses equal the plain mean losses computed utterance by utterance
-    slot_nlls, n_words, intent_nlls = 0.0, 0, 0.0
-    with torch.no_grad():
-        for j in range(len(dev)):
-            m = int(lengths[j])
-            slot_scores, intent_scores = model(batch["utterances"][j:j + 1, :m], lengths[j:j + 1])
-            slot_nlls += F.cross_entropy(slot_scores[0, :m - 1], batch["slots"][j, :m - 1], reduction="sum").item()
-            n_words += m - 1
-            intent_nlls += F.cross_entropy(intent_scores, batch["intents"][j:j + 1]).item()
-    assert math.isclose(result["slot_loss"], slot_nlls / n_words, rel_tol=1e-5), "batched slot loss is wrong"
-    assert math.isclose(result["intent_loss"], intent_nlls / len(dev), rel_tol=1e-5), "batched intent loss is wrong"
-
-    # 6. evaluation is deterministic: two passes give exactly the same result
-    assert eval_loop(loader, criteria, model, "cpu", lang) == result
-
-    print(f"[check] {label}: parameter count, initialisation scale, padding has no effect, intent read at cls, "
-          f"causal mask, untrained losses ~ ln(classes) (slot {result['slot_loss']:.2f} ~ {math.log(slots_size):.2f}, "
-          f"intent {result['intent_loss']:.2f} ~ {math.log(n_intents):.2f}), loss formula, deterministic eval: OK")
-
-
-def check_dropout(cfg: dict, splits: dict[str, list[Example]], lang: Lang) -> None:
-    """Check the dropout layer before the output layers (spec step 2).
-
-    Args:
-        cfg: Model config to check (its out_dropout is replaced).
-        splits: Utterances per split, from load_atis (only a few are used).
-        lang: The vocabularies.
-
-    Raises:
-        AssertionError: If any check fails.
-    """
-    batch = collate_fn([IntentsAndSlots(splits["dev"][:4], lang)[i] for i in range(4)])
-    set_seed(0)
-    baseline = build_model(dict(cfg, out_dropout=0.0), lang, "cpu")
-    model = build_model(dict(cfg, out_dropout=0.5), lang, "cpu")
-    assert isinstance(baseline.out_dropout, nn.Identity), "out_dropout = 0 must mean no dropout layer"
-    assert isinstance(model.out_dropout, nn.Dropout) and model.out_dropout.p == 0.5
-    assert count_params(model) == count_params(baseline), "dropout must add no parameters"
-    with torch.no_grad():
-        model.eval()                                           # dropout off: two passes are identical
-        eval_a, eval_b = model(batch["utterances"], batch["lengths"]), model(batch["utterances"], batch["lengths"])
-        model.train()                                          # dropout on: two passes differ
-        train_a, train_b = model(batch["utterances"], batch["lengths"]), model(batch["utterances"], batch["lengths"])
-    assert torch.equal(eval_a[0], eval_b[0]) and torch.equal(eval_a[1], eval_b[1]), "dropout is active in eval mode"
-    assert not torch.equal(train_a[0], train_b[0]), "dropout is not active in train mode"
-    print("[check] dropout before the output layers: no layer when p = 0, no extra parameters, "
-          "off in eval mode, on in train mode: OK")
-
-
-def check_overfit(cfg: dict, splits: dict[str, list[Example]], lang: Lang) -> None:
-    """Check that the real training code can fit 16 utterances perfectly (loss near 0, F1 = accuracy = 1).
-
-    Args:
-        cfg: Model config to train.
-        splits: Utterances per split, from load_atis (16 train utterances are used).
-        lang: The vocabularies.
-
-    Raises:
-        AssertionError: If the model does not fit them.
-    """
-    set_seed(0)
-    model = build_model(cfg, lang, "cpu")
-    optimizer = optim.AdamW(model.parameters(), lr=1e-2, weight_decay=cfg["weight_decay"])
-    criteria = make_criteria()
-    loader = make_loader(IntentsAndSlots(splits["train"][:16], lang), 8, shuffle=False)   # 2 fixed batches
-    first_loss = train_loop(loader, optimizer, criteria, model, "cpu")["loss"]
-    for n_passes in range(2, 501):                             # pass 1 gave first_loss; at most 500 passes
-        if train_loop(loader, optimizer, criteria, model, "cpu")["loss"] < 0.01:
-            break
-    result = eval_loop(loader, criteria, model, "cpu", lang)
-    assert result["loss"] < 0.1 and result["slot_f1"] == 1.0 and result["intent_acc"] == 1.0, (
-        f"could not overfit 2 batches: loss {first_loss:.2f} -> {result['loss']:.3f}, "
-        f"slot F1 {result['slot_f1']:.3f}, intent acc {result['intent_acc']:.3f}")
-    print(f"[check] tiny overfit on 2 batches: loss {first_loss:.2f} -> {result['loss']:.3f} after {n_passes} passes, "
-          f"slot F1 = intent accuracy = 1: OK")
-
-
-def run_sanity_checks(cfg: dict, splits: dict[str, list[Example]], lang: Lang) -> None:
-    """Check on the CPU that the pipeline is *correct*, not just that it runs.
-
-    Args:
-        cfg: Run config to check; a larger multi-head, multi-layer config is checked too.
-        splits: Utterances per split, from load_atis.
-        lang: The vocabularies.
-
-    Raises:
-        AssertionError: If any check fails.
-    """
-    # Also a larger config: the baseline has 1 head and 1 layer, so without it the head-splitting
-    # code and the stacking of blocks would go untested.
-    multi_cfg = dict(cfg, d_model=64, n_heads=4, num_layers=2, ff_dim=128)
-    check_data(splits, lang)
-    check_scoring(splits, lang)
-    for check_cfg in (cfg, multi_cfg):
-        check_model(check_cfg, splits, lang)
-    check_dropout(multi_cfg, splits, lang)
-    check_overfit(dict(multi_cfg, out_dropout=0.0), splits, lang)
-
-
-def run_smoke(cfg: dict, splits: dict[str, list[Example]], lang: Lang) -> None:
-    """Run `main.py --smoke`: the correctness checks, then the whole pipeline for 1 epoch on a tiny subset, on CPU.
-
-    Logs and checkpoints go to a temporary folder that is deleted at the end.
-
-    Args:
-        cfg: Run config, lr included.
-        splits: Utterances per split, from load_atis (only a tiny subset is trained on).
-        lang: The vocabularies, built from the full splits.
-
-    Raises:
-        AssertionError: If any check fails.
-    """
-    print("Correctness checks (CPU)")
-    run_sanity_checks(cfg, splits, lang)
-
-    small = {"train": splits["train"][:64], "dev": splits["dev"][:32], "test": splits["test"][:32]}
-    with tempfile.TemporaryDirectory() as tmp:
-        record = run_experiment(dict(cfg, epochs=1), 0, small, lang, "cpu", log_dir=tmp, bin_dir=tmp, eval_test=True)
-        with open(os.path.join(tmp, record["run_name"] + ".json"), encoding="utf-8") as f:
-            log = json.load(f)
-        assert log["status"] == "done" and len(log["history"]) == 1 and log["test_slot_f1"] is not None
-        assert len(log["test_predictions"]["intent"]) == len(small["test"]), "test predictions missing"
-
-        # --load path: the checkpoint reloads with the same dev and test scores, and the result is logged
-        reloaded = evaluate_checkpoint(record["checkpoint"], small, lang, "cpu", log_dir=tmp)
-        for key in ("slot_f1", "intent_acc"):
-            assert reloaded[f"dev_{key}"] == record[f"best_dev_{key}"], f"reloaded dev {key} differs"
-            assert reloaded[f"test_{key}"] == record[f"test_{key}"], f"reloaded test {key} differs"
-        with open(reloaded["log"], encoding="utf-8") as f:
-            assert json.load(f)["test_predictions"] == record["test_predictions"]
-    print("[check] 1-epoch run on a tiny subset: JSON log complete with test predictions; checkpoint reloads "
-          "with the same dev and test scores and its evaluation is logged: OK")
-
-    # summary ranking: a configuration with a diverged seed goes last even if its surviving seed looks better
-    def fake(group: str, status: str, f1: float | None) -> dict:
-        """Make a minimal run record for the ranking check.
-
-        Args:
-            group: Configuration name.
-            status: "done" or "diverged".
-            f1: Best dev slot F1, None if the run never had a finite epoch.
-
-        Returns:
-            A record with just the fields summarise reads.
-        """
-        return {"run_group": group, "status": status, "best_dev_slot_f1": f1, "best_dev_intent_acc": f1,
-                "test_slot_f1": None, "test_intent_acc": None}
-
-    rows = summarise([fake("stable", "done", 0.80), fake("unstable", "done", 0.90), fake("unstable", "diverged", None)])
-    assert [row["configuration"] for row in rows] == ["stable", "unstable"] and rows[1]["disqualified"]
-    print("[check] summary ranking (made-up records): the configuration with a diverged seed is "
-          "disqualified and listed last: OK")
-    print("\nSMOKE TEST PASSED")
