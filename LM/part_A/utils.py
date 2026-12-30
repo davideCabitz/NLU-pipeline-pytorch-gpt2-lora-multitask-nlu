@@ -1,8 +1,6 @@
-"""Data loading and preprocessing for Part 1.A (language modelling on Penn Treebank).
+"""Penn Treebank loading and batching for Part 1.A, adapted from lab 04 (04_LM_with_transformers.ipynb).
 
-Adapted from lab 04 (04_LM_with_transformers.ipynb). This file only *defines* functions and
-classes: nothing is read, downloaded or built when it is imported. main.py decides what to load
-and with which batch sizes.
+The one change to the lab's computation is how the scored tokens are counted (collate_fn).
 """
 import os
 from functools import partial
@@ -12,26 +10,27 @@ import torch.utils.data as data
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
-PART_DIR = os.path.dirname(os.path.abspath(__file__))  # from this file's location: works from any folder
+PART_DIR = os.path.dirname(os.path.abspath(__file__))  # not the working directory: main.py may run from any folder
 DEFAULT_DATA_DIR = os.path.join(PART_DIR, "dataset", "PennTreeBank")
 
 PTB_FILES = {"train": "ptb.train.txt", "dev": "ptb.valid.txt", "test": "ptb.test.txt"}
-PTB_LINES = {"train": 42068, "dev": 3370, "test": 3761}  # checked on load: catches wrong or truncated files
+PTB_LINES = {"train": 42068, "dev": 3370, "test": 3761}  # asserted on load: catches a wrong or truncated file
 
 TOKENIZER_NAME = "openai-community/gpt2"
 
-TokenBatch = tuple[torch.Tensor, torch.Tensor, int]  # (input_ids, labels, n_tokens), made by collate_fn
+TokenBatch = tuple[torch.Tensor, torch.Tensor, int]  # (input_ids, labels, n_tokens) from collate_fn
 
 
 def read_file(path: str, eos_token: str = "<eos>") -> list[str]:
     """Read a PTB file, one sentence per line.
 
     Args:
-        path: Path of the PTB file.
+        path: The PTB file.
         eos_token: Text appended to every sentence.
 
     Returns:
-        The stripped lines, each ending with " <eos>" as plain text (not a special token).
+        The stripped lines, each ending with " <eos>" as plain text: GPT-2 splits it into ordinary
+        sub-tokens, which are predicted and scored like any other.
     """
     output = []
     with open(path, "r", encoding="utf-8") as f:
@@ -41,11 +40,7 @@ def read_file(path: str, eos_token: str = "<eos>") -> list[str]:
 
 
 class PennTreeBank(data.Dataset):
-    """A list of sentences (plain strings) seen as a PyTorch Dataset.
-
-    Implements __len__ and __getitem__, the two methods DataLoader needs. Tokenization happens later,
-    in collate_fn, because padding depends on the longest sentence of each batch.
-    """
+    """PTB sentences as raw strings; tokenization is left to collate_fn, which pads each batch to its longest."""
 
     def __init__(self, corpus: list[str]) -> None:
         """Store the sentences.
@@ -96,10 +91,10 @@ def load_ptb(data_dir: str = DEFAULT_DATA_DIR) -> dict[str, list[str]]:
 
 
 def load_tokenizer(name: str = TOKENIZER_NAME) -> PreTrainedTokenizerBase:
-    """Load the GPT-2 BPE tokenizer (vocabulary of 50,257 sub-tokens) and set it up for padding.
+    """Load the GPT-2 BPE tokenizer (50,257 sub-tokens) and give it a pad token.
 
     Args:
-        name: Hugging Face name of the tokenizer.
+        name: Hugging Face id of the tokenizer.
 
     Returns:
         The tokenizer, padding on the right with the end-of-text token.
@@ -108,18 +103,17 @@ def load_tokenizer(name: str = TOKENIZER_NAME) -> PreTrainedTokenizerBase:
     # GPT-2 has no pad token. Reusing end-of-text (id 50256) is safe only because it never occurs
     # in PTB: "<eos>" is plain text, split into ordinary sub-tokens. collate_fn asserts this.
     tokenizer.pad_token = tokenizer.eos_token
-    tokenizer.padding_side = "right"  # causal mask already hides later positions: padding stays unseen
+    tokenizer.padding_side = "right"  # the causal mask already hides later positions, so padding is never seen
     return tokenizer
 
 
 def collate_fn(batch: list[str], tokenizer: PreTrainedTokenizerBase) -> TokenBatch:
-    """Turn a list of sentences into one batch for next-token prediction.
+    """Tokenize a batch of sentences into next-token inputs and targets.
 
     For a sentence of sub-tokens t0 t1 ... tn:
         input_ids = t0 ... t(n-1)
-        labels    = t1 ... tn        (labels[i] is the token that follows input_ids[i])
-    Shorter sentences are right-padded with pad_id, which the loss ignores. The tensors stay on the
-    CPU: the training and evaluation loops move them to the device.
+        labels    = t1 ... tn
+    Shorter sentences are right-padded with pad_id, which the loss ignores.
 
     Args:
         batch: The sentences of one batch.
@@ -158,14 +152,14 @@ def make_loader(sentences: list[str], tokenizer: PreTrainedTokenizerBase, batch_
     Returns:
         A DataLoader that yields (input_ids, labels, n_tokens) batches.
     """
-    generator = torch.Generator().manual_seed(seed) if shuffle else None  # repeatable: same seed, same batches
+    generator = torch.Generator().manual_seed(seed) if shuffle else None  # own generator: order depends on seed only
     return DataLoader(PennTreeBank(sentences), batch_size=batch_size, shuffle=shuffle,
                       collate_fn=partial(collate_fn, tokenizer=tokenizer), generator=generator)
 
 
 def get_loaders(splits: dict[str, list[str]], tokenizer: PreTrainedTokenizerBase, train_batch_size: int,
                 eval_batch_size: int, seed: int) -> dict[str, DataLoader]:
-    """Build the train, dev and test DataLoaders, as in the lab.
+    """Build the train, dev and test DataLoaders.
 
     Args:
         splits: Sentences per split, from load_ptb.

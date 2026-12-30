@@ -1,9 +1,11 @@
-"""Model of Part 1.A: a small GPT-2 (decoder-only Transformer) written from scratch in PyTorch.
+"""GPT-2 (decoder-only Transformer) written from scratch for Part 1.A, from lab 04 (04_LM_with_transformers.ipynb).
 
-Taken from lab 04 (04_LM_with_transformers.ipynb); the computation is unchanged. This is the
-*baseline* architecture of the spec:
-- no dropout layers yet: the `dropout` arguments are accepted but not used (step 2 of the spec);
-- no weight tying yet: token_embed and lm_head are two separate matrices (step 3 of the spec).
+Changes to the lab's model, as the spec requires:
+- step 2: four dropout layers, all with the same rate `dropout`, in the places the spec lists (marked
+  "dropout 1 of 4" to "4 of 4" below). With dropout 0 no random numbers are drawn, so the model computes
+  exactly the lab baseline;
+- step 3: optional weight tying, lm_head uses the very same weight tensor as token_embed. lm_head keeps
+  its own bias: the spec ties the weights, and the embedding has no bias to share.
 """
 import torch
 import torch.nn as nn
@@ -11,28 +13,30 @@ import torch.nn.functional as F
 
 
 class MultiHeadAttention(nn.Module):
-    """Causal multi-head self-attention: every position mixes the values of itself and of the earlier positions."""
+    """Causal multi-head self-attention, with dropout on the attention weights and on the output."""
 
     def __init__(self, d_model: int, n_heads: int, dropout: float = 0.1) -> None:
-        """Create the query, key, value and output projections.
+        """Initialize the attention layer.
 
         Args:
             d_model: Size of the token vectors.
             n_heads: Number of attention heads; must divide d_model.
-            dropout: Not used in the baseline (step 2 of the spec adds the dropout layers).
+            dropout: Rate of the two dropout layers: on the attention weights and after out_proj.
 
         Raises:
             AssertionError: If n_heads does not divide d_model.
         """
         super().__init__()
-        assert d_model % n_heads == 0          # every head gets the same number of dimensions
+        assert d_model % n_heads == 0
         self.n_heads = n_heads
-        self.h_dim = d_model // n_heads        # dimensions per head
+        self.h_dim = d_model // n_heads
 
-        self.w_q = nn.Linear(d_model, d_model)  # q, k, v for all heads at once; split in forward
+        self.w_q = nn.Linear(d_model, d_model)  # all heads at once, split in forward
         self.w_k = nn.Linear(d_model, d_model)
         self.w_v = nn.Linear(d_model, d_model)
-        self.out_proj = nn.Linear(d_model, d_model)  # concatenated heads back to d_model
+        self.out_proj = nn.Linear(d_model, d_model)
+        self.attn_dropout = nn.Dropout(dropout)  # dropout 2 of 4: on the attention weights
+        self.out_dropout = nn.Dropout(dropout)   # dropout 3 of 4: after the output projection
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """Apply causal self-attention.
@@ -44,46 +48,50 @@ class MultiHeadAttention(nn.Module):
         Returns:
             The new token vectors, shape (B, L, d_model).
         """
-        B, L, d_model = x.size()  # batch size, sequence length, d_model
+        B, L, d_model = x.size()
 
-        q = self.w_q(x)  # (B, L, d_model)
-        k = self.w_k(x)  # (B, L, d_model)
-        v = self.w_v(x)  # (B, L, d_model)
+        q = self.w_q(x)
+        k = self.w_k(x)
+        v = self.w_v(x)
 
-        q = q.view(B, L, self.n_heads, self.h_dim).transpose(1, 2)  # n_heads chunks of h_dim: (B, n_heads, L, h_dim)
+        q = q.view(B, L, self.n_heads, self.h_dim).transpose(1, 2)  # (B, n_heads, L, h_dim)
         k = k.view(B, L, self.n_heads, self.h_dim).transpose(1, 2)
         v = v.view(B, L, self.n_heads, self.h_dim).transpose(1, 2)
 
-        # (B, n_heads, L, h_dim) @ (B, n_heads, h_dim, L) -> (B, n_heads, L, L): one score per pair, per head
-        similarity = q @ k.transpose(-2, -1)
-        similarity = similarity * (1 / torch.sqrt(torch.tensor(self.h_dim)))  # so scores don't grow with h_dim
-        similarity = similarity.masked_fill(mask == 0, float('-inf'))  # later positions: softmax weight exactly 0
-        attn = F.softmax(similarity, dim=-1)  # per position: weights over the positions it can see
+        similarity = q @ k.transpose(-2, -1)  # (B, n_heads, L, L): one score per pair of positions, per head
+        similarity = similarity * (1 / torch.sqrt(torch.tensor(self.h_dim)))  # else a large h_dim saturates the softmax
+        similarity = similarity.masked_fill(mask == 0, float('-inf'))  # later positions get softmax weight exactly 0
+        attn = F.softmax(similarity, dim=-1)
+        attn = self.attn_dropout(attn)
 
-        y = attn @ v  # (B, n_heads, L, L) @ (B, n_heads, L, h_dim) -> (B, n_heads, L, h_dim)
+        y = attn @ v  # (B, n_heads, L, h_dim)
         y = y.transpose(1, 2)  # (B, L, n_heads, h_dim)
-        y = y.contiguous().view(B, L, d_model)  # concatenate the heads; view() needs contiguous memory
+        y = y.contiguous().view(B, L, d_model)  # concatenate the heads; view needs contiguous memory after transpose
         y = self.out_proj(y)
+        y = self.out_dropout(y)
 
         return y
 
 
 class FeedForward(nn.Module):
-    """Position-wise feed-forward network: Linear -> GELU -> Linear, applied to every token on its own."""
+    """Position-wise feed-forward network: Linear -> GELU -> Linear -> Dropout."""
 
     def __init__(self, d_model: int, hidden_dim: int, dropout: float = 0.1) -> None:
-        """Create the two linear layers.
+        """Initialize the network.
 
         Args:
             d_model: Size of the token vectors.
             hidden_dim: Size of the hidden layer (ff_dim).
-            dropout: Not used in the baseline (step 2 of the spec adds the dropout layers).
+            dropout: Rate of the dropout layer after the last linear layer.
         """
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(d_model, hidden_dim),
             nn.GELU(),
             nn.Linear(hidden_dim, d_model),
+            # dropout 4 of 4: after the last linear layer; it has no weights and comes last, so the weight
+            # names (net.0, net.2) are unchanged
+            nn.Dropout(dropout),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -99,19 +107,16 @@ class FeedForward(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    """One GPT-2 block (pre-LayerNorm): x + attention(LN(x)), then x + feed_forward(LN(x)).
-
-    The two `x + ...` are the residual connections.
-    """
+    """One GPT-2 block (pre-LayerNorm): x + attention(LN(x)), then x + feed_forward(LN(x))."""
 
     def __init__(self, d_model: int, n_heads: int, ff_dim: int, dropout: float = 0.1) -> None:
-        """Create the block's two LayerNorms, attention and feed-forward network.
+        """Initialize the block.
 
         Args:
             d_model: Size of the token vectors.
             n_heads: Number of attention heads.
             ff_dim: Hidden size of the feed-forward network.
-            dropout: Passed on; not used in the baseline.
+            dropout: Rate of the block's three dropout layers (two in attention, one in the feed-forward).
         """
         super().__init__()
         self.ln1 = nn.LayerNorm(d_model)
@@ -146,10 +151,11 @@ class GPT2(nn.Module):
         num_layers: int = 12,
         ff_dim: int = 3072,
         dropout: float = 0.1,
+        weight_tying: bool = False,
     ) -> None:
-        """Create the layers and the causal mask.
+        """Initialize the model and its causal mask.
 
-        The defaults are GPT-2's; the baseline overrides them with much smaller values.
+        The size defaults are GPT-2 small's; functions.model_kwargs always passes the run's own values.
 
         Args:
             vocab_size: Number of tokens in the vocabulary.
@@ -158,13 +164,15 @@ class GPT2(nn.Module):
             n_heads: Attention heads per block.
             num_layers: Number of Transformer blocks.
             ff_dim: Hidden size of each feed-forward network.
-            dropout: Passed on; not used in the baseline.
+            dropout: Rate of every dropout layer (1 after the embeddings + 3 per block); 0 turns them all off.
+            weight_tying: If True, lm_head.weight is token_embed.weight (one shared tensor).
         """
         super().__init__()
         self.pos_emb_size = pos_emb_size
 
         self.token_embed = nn.Embedding(vocab_size, d_model)
         self.pos_embed = nn.Embedding(pos_emb_size, d_model)  # learned, as in GPT-2 (not sinusoidal)
+        self.emb_dropout = nn.Dropout(dropout)  # dropout 1 of 4: after summing token and positional embeddings
 
         self.blocks = nn.ModuleList([
             TransformerBlock(d_model, n_heads, ff_dim, dropout)
@@ -172,9 +180,13 @@ class GPT2(nn.Module):
         ])
 
         self.ln_f = nn.LayerNorm(d_model)
-        self.lm_head = nn.Linear(d_model, vocab_size)  # output layer; not tied to token_embed yet
+        self.lm_head = nn.Linear(d_model, vocab_size)
+        if weight_tying:
+            # Step 3. Same shape (vocab_size, d_model): row i is token i's input vector and its output vector.
+            # Assigning the Parameter makes both layers use, and update, one tensor; only the bias stays separate.
+            self.lm_head.weight = self.token_embed.weight
 
-        # lower-triangular: (sub)token i can attend only to (sub)tokens j, 0 <= j <= i
+        # lower-triangular: position i attends only to positions j <= i
         mask = torch.tril(torch.ones(pos_emb_size, pos_emb_size)).unsqueeze(0).unsqueeze(0)
         self.register_buffer("mask", mask)  # not learned, but moves with the model on .to(device)
 
@@ -190,11 +202,12 @@ class GPT2(nn.Module):
         Raises:
             AssertionError: If L > pos_emb_size.
         """
-        B, L = idx.shape  # batch size, sequence length
+        _, L = idx.shape
         assert L <= self.pos_emb_size  # no positional embedding was learned beyond pos_emb_size
 
         pos = torch.arange(L, device=idx.device)
-        x = self.token_embed(idx) + self.pos_embed(pos)  # (B, L, d_model): the (L, d_model) positions broadcast over B
+        x = self.token_embed(idx) + self.pos_embed(pos)  # (B, L, d_model); the positions broadcast over B
+        x = self.emb_dropout(x)
 
         mask = self.mask[:, :, :L, :L]  # (1, 1, L, L), broadcast over the batch and the heads
 
@@ -204,4 +217,4 @@ class GPT2(nn.Module):
         x = self.ln_f(x)
         logits = self.lm_head(x)
 
-        return logits  # (B, L, vocab)
+        return logits

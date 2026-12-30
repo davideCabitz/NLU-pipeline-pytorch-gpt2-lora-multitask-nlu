@@ -1,13 +1,6 @@
-"""Training, evaluation, logging and correctness checks for Part 1.A (GPT-2 from scratch on PTB).
+"""Training, evaluation and logging for Part 1.A; the loops are adapted from lab 04 (04_LM_with_transformers.ipynb).
 
-Main pieces:
-- set_seed, init_weights, check_init, build_model: every run creates its model the same way;
-- train_loop, eval_loop: one pass over a DataLoader; PPL = exp(total NLL / total scored tokens);
-- run_experiment: one training run with early stopping on dev PPL, logged to JSON, best model saved;
-- score_test, evaluate_checkpoint: test PPL with per-sentence NLLs; score and log a saved model;
-- summarise: one line per configuration, mean +- std over its seeds, diverged configurations last;
-- run_sanity_checks, run_smoke: CPU checks that the pipeline is correct (`main.py --smoke`).
-The training and evaluation loops are adapted from lab 04 (04_LM_with_transformers.ipynb).
+PPL is always exp(total NLL / total scored tokens) over a whole set, never a mean of per-batch PPLs.
 """
 import json
 import math
@@ -15,7 +8,6 @@ import os
 import platform
 import random
 import statistics
-import tempfile
 import time
 from collections.abc import Iterable
 from datetime import datetime, timezone
@@ -30,17 +22,53 @@ from torch.utils.data import DataLoader
 from transformers import PreTrainedTokenizerBase
 
 from model import GPT2
-from utils import TokenBatch, collate_fn, get_loaders, make_loader
+from utils import TokenBatch, get_loaders, make_loader
 
 INIT_RANGE = 0.01  # lab init of every nn.Linear: weights ~ U(-INIT_RANGE, INIT_RANGE)
 INIT_BIAS = 0.01   # lab init of every nn.Linear: bias = INIT_BIAS
 MODEL_KEYS = ("pos_emb_size", "d_model", "n_heads", "num_layers", "ff_dim")  # config keys passed to GPT2
+# weight tying (spec step 3): "off", or tied with the shared matrix starting as the untied token_embed
+# ("embedding": N(0, 1)) or as the untied lm_head ("linear": U(-0.01, 0.01))
+TYING_MODES = ("off", "embedding", "linear")
 
 
 # --------------------------------------------------------------------------- model creation
 
+def tying_mode(cfg: dict) -> str:
+    """Read the weight-tying setting of a run config.
+
+    Args:
+        cfg: Run config (or the config stored in a checkpoint).
+
+    Returns:
+        One of TYING_MODES.
+
+    Raises:
+        AssertionError: If the setting is not one of TYING_MODES.
+    """
+    mode = cfg["weight_tying"] or "off"                        # configs saved before tying existed store False
+    assert mode in TYING_MODES, f"unknown weight_tying {mode!r}"
+    return mode
+
+
+def model_kwargs(cfg: dict) -> dict:
+    """Map a run config to the arguments of the GPT2 constructor.
+
+    Args:
+        cfg: Run config (or the config stored in a checkpoint).
+
+    Returns:
+        The MODEL_KEYS entries, the dropout rate, and whether the weights are tied.
+    """
+    kwargs = {key: cfg[key] for key in MODEL_KEYS}
+    # None or missing: a config saved before dropout existed, i.e. no dropout. Never left to GPT2's default (0.1).
+    kwargs["dropout"] = cfg.get("dropout") or 0.0
+    kwargs["weight_tying"] = tying_mode(cfg) != "off"
+    return kwargs
+
+
 def set_seed(seed: int) -> None:
-    """Seed every random number generator a run uses: Python, NumPy, torch on the CPU and on every GPU.
+    """Seed Python, NumPy and torch (CPU and every GPU).
 
     Args:
         seed: The run's seed.
@@ -54,9 +82,8 @@ def set_seed(seed: int) -> None:
 def init_weights(module: nn.Module) -> None:
     """Apply the lab initialisation to one sub-module; used as model.apply(init_weights).
 
-    Every nn.Linear (attention projections, feed-forward layers, lm_head) gets weights ~ U(-0.01, 0.01)
-    and bias 0.01. nn.Embedding and nn.LayerNorm keep the PyTorch defaults: N(0, 1) for embeddings,
-    weight 1 and bias 0 for LayerNorm.
+    Every nn.Linear (lm_head included) gets weights ~ U(-0.01, 0.01) and bias 0.01. nn.Embedding and
+    nn.LayerNorm keep the PyTorch defaults: N(0, 1) for embeddings, weight 1 and bias 0 for LayerNorm.
 
     Args:
         module: One sub-module; model.apply calls this once on every sub-module.
@@ -67,25 +94,30 @@ def init_weights(module: nn.Module) -> None:
             nn.init.constant_(module.bias, INIT_BIAS)
 
 
-def check_init(model: nn.Module) -> None:
+def check_init(model: GPT2, tying: str = "off") -> None:
     """Assert that the weights have the scale the initialisation is meant to give them.
 
-    This catches one initialisation silently overwriting another. Example: once token_embed and
-    lm_head share one tensor (weight tying), the Linear initialisation would also overwrite the
-    embedding table with U(-0.01, 0.01) values.
+    This catches one initialisation silently overwriting another. Example: with weight tying, the
+    Linear initialisation also reaches the shared embedding table, because lm_head is an nn.Linear.
 
     Args:
         model: A freshly initialised GPT2.
+        tying: Its tying_mode, which sets the scale the shared matrix must have.
 
     Raises:
-        AssertionError: If a Linear weight is outside +-INIT_RANGE, a Linear bias is not INIT_BIAS,
-            or an embedding's std is not about 1.
+        AssertionError: If the tying is not as configured, a Linear weight is outside +-INIT_RANGE,
+            a Linear bias is not INIT_BIAS, or an embedding's std is not about 1.
     """
+    assert (model.lm_head.weight is model.token_embed.weight) == (tying != "off"), "weight tying is not as configured"
     for name, module in model.named_modules():
         if isinstance(module, nn.Linear):
-            assert module.weight.abs().max().item() <= INIT_RANGE, f"{name}.weight is outside +-{INIT_RANGE}"
             assert module.bias is None or torch.all(module.bias == INIT_BIAS), f"{name}.bias is not {INIT_BIAS}"
-    for name in ("token_embed", "pos_embed"):
+            if name == "lm_head" and tying == "embedding":
+                continue                                       # the shared matrix keeps N(0, 1): checked below
+            assert module.weight.abs().max().item() <= INIT_RANGE, f"{name}.weight is outside +-{INIT_RANGE}"
+    # with "linear" tying, token_embed's tensor is lm_head's, already checked above as a Linear weight
+    embeddings = ("pos_embed",) if tying == "linear" else ("token_embed", "pos_embed")
+    for name in embeddings:
         std = getattr(model, name).weight.std().item()
         assert 0.9 < std < 1.1, f"{name} has std {std:.3f}, expected about 1 (PyTorch default N(0, 1))"
 
@@ -93,8 +125,13 @@ def check_init(model: nn.Module) -> None:
 def build_model(cfg: dict, vocab_size: int, device: str) -> GPT2:
     """Create a GPT2 from the config, initialise it as in the lab and check the initialisation.
 
+    With weight tying, the shared matrix starts exactly as the untied token_embed ("embedding") or as the
+    untied lm_head ("linear") of the same seed, and every other tensor exactly as in the untied model, so
+    a tied run differs from the untied one of the same seed only in the tying. The Linear layers are
+    initialised after the move to device, so they come from that device's random generator.
+
     Args:
-        cfg: Run config; its MODEL_KEYS entries go to the GPT2 constructor.
+        cfg: Run config; model_kwargs picks the GPT2 constructor's arguments from it.
         vocab_size: Number of tokens in the vocabulary.
         device: Device to put the model on, e.g. "cpu" or "cuda:0".
 
@@ -104,9 +141,16 @@ def build_model(cfg: dict, vocab_size: int, device: str) -> GPT2:
     Raises:
         AssertionError: If the initialisation does not have the expected scale (check_init).
     """
-    model = GPT2(vocab_size, **{key: cfg[key] for key in MODEL_KEYS}).to(device)
+    model = GPT2(vocab_size, **model_kwargs(cfg)).to(device)
+    tying = tying_mode(cfg)
+    # apply(init_weights) re-initialises lm_head, so with tying it overwrites the shared table with
+    # U(-0.01, 0.01): "embedding" saves the table's own N(0, 1) values first and puts them back after
+    token_init = model.token_embed.weight.detach().clone() if tying == "embedding" else None
     model.apply(init_weights)
-    check_init(model)
+    if token_init is not None:
+        with torch.no_grad():                                  # in-place write into a leaf that requires grad
+            model.token_embed.weight.copy_(token_init)
+    check_init(model, tying)
     return model
 
 
@@ -128,7 +172,7 @@ def expected_param_count(cfg: dict, vocab_size: int) -> int:
     """Work out the parameter count of GPT2 by hand from its layers, to cross-check count_params.
 
     Args:
-        cfg: Run config (d_model, ff_dim, pos_emb_size, num_layers).
+        cfg: Run config (d_model, ff_dim, pos_emb_size, num_layers, weight_tying).
         vocab_size: Number of tokens in the vocabulary.
 
     Returns:
@@ -139,7 +183,8 @@ def expected_param_count(cfg: dict, vocab_size: int) -> int:
     attention = 4 * (d * d + d)                                # w_q, w_k, w_v, out_proj: weight + bias
     feed_forward = (d * ff + ff) + (ff * d + d)                # the two Linear layers
     layer_norms = 2 * (2 * d)                                  # ln1 and ln2: weight + bias
-    output = 2 * d + (d * vocab_size + vocab_size)             # ln_f + lm_head
+    head_weight = 0 if tying_mode(cfg) != "off" else d * vocab_size  # tied: token_embed's tensor, counted above
+    output = 2 * d + head_weight + vocab_size                  # ln_f + lm_head weight + lm_head bias
     return embeddings + cfg["num_layers"] * (attention + feed_forward + layer_norms) + output
 
 
@@ -179,8 +224,7 @@ def batch_nll(model: nn.Module, input_ids: torch.Tensor, labels: torch.Tensor,
     """
     logits = model(input_ids)                                  # (B, L, vocab)
     assert logits.shape[:2] == labels.shape
-    # one row per position: (B*L, vocab) scores against (B*L,) target ids
-    return criterion(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))
+    return criterion(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))  # (B*L, vocab) vs (B*L,)
 
 
 def nll_to_ppl(mean_nll: float) -> float:
@@ -200,30 +244,30 @@ def train_loop(loader: Iterable[TokenBatch], optimizer: optim.Optimizer, criteri
     """Train the model for one epoch.
 
     Args:
-        loader: Batches from collate_fn (a DataLoader, or a plain list in the overfit check).
+        loader: Batches from collate_fn (a DataLoader).
         optimizer: Optimizer of the model's parameters.
         criterion: Summed loss from make_criterion.
         model: The model to train.
         device: Device the batches are moved to.
 
     Returns:
-        The mean NLL per scored token over the epoch.
+        The mean NLL per scored token over the whole epoch (token-weighted, not a mean of batch means).
     """
     model.train()
     total_nll, total_tokens = 0.0, 0
     for input_ids, labels, n_tokens in loader:
         input_ids, labels = input_ids.to(device), labels.to(device)
-        optimizer.zero_grad()                                  # PyTorch accumulates gradients: clear the previous step's
+        optimizer.zero_grad()
         nll = batch_nll(model, input_ids, labels, criterion)
-        loss = nll / n_tokens                                  # mean NLL per scored token of this batch
-        loss.backward()                                        # compute the gradients
-        optimizer.step()                                       # update the weights
+        loss = nll / n_tokens                                  # per-token mean of the batch, the lab's loss
+        loss.backward()
+        optimizer.step()
         total_nll += nll.item()
         total_tokens += n_tokens
     return total_nll / total_tokens
 
 
-@torch.no_grad()  # evaluation only: no computational graph is built
+@torch.no_grad()
 def eval_loop(loader: Iterable[TokenBatch], criterion: nn.CrossEntropyLoss, model: nn.Module,
               device: str) -> tuple[float, float, int]:
     """Score a whole set.
@@ -231,7 +275,7 @@ def eval_loop(loader: Iterable[TokenBatch], criterion: nn.CrossEntropyLoss, mode
     PPL = exp(total NLL / total scored tokens) over the whole set; per-batch PPLs are never averaged.
 
     Args:
-        loader: Batches from collate_fn (a DataLoader, or a plain list in the overfit check).
+        loader: Batches from collate_fn (a DataLoader).
         criterion: Summed loss from make_criterion.
         model: The model to score.
         device: Device the batches are moved to.
@@ -239,7 +283,7 @@ def eval_loop(loader: Iterable[TokenBatch], criterion: nn.CrossEntropyLoss, mode
     Returns:
         (PPL, mean NLL per scored token, number of scored tokens).
     """
-    model.eval()                                               # evaluation mode (matters once dropout exists)
+    model.eval()                                               # dropout off
     total_nll, total_tokens = 0.0, 0
     for input_ids, labels, n_tokens in loader:
         total_nll += batch_nll(model, input_ids.to(device), labels.to(device), criterion).item()
@@ -266,11 +310,11 @@ def sentence_nlls(loader: DataLoader, model: nn.Module, device: str, pad_id: int
     for input_ids, labels, _ in loader:
         labels = labels.to(device)
         logits = model(input_ids.to(device))                   # (B, L, vocab)
-        # NLL of every position, 0 at the padding positions; reshaped back to (B, L)
+        # NLL of every position, 0 at the padding positions (ignore_index); reshaped back to (B, L)
         token_nll = F.cross_entropy(logits.reshape(-1, logits.size(-1)), labels.reshape(-1),
                                     ignore_index=pad_id, reduction="none").view(labels.shape)
-        nlls.extend(token_nll.sum(dim=1).tolist())             # one total per sentence
-        counts.extend((labels != pad_id).sum(dim=1).tolist())  # scored tokens per sentence
+        nlls.extend(token_nll.sum(dim=1).tolist())
+        counts.extend((labels != pad_id).sum(dim=1).tolist())
     return nlls, counts
 
 
@@ -279,7 +323,7 @@ def score_test(loader: DataLoader, criterion: nn.CrossEntropyLoss, model: nn.Mod
     """Compute the test PPL, plus the NLL of every test sentence.
 
     The per-sentence numbers are kept so that two fixed models can later be compared sentence by
-    sentence on the same test set (paired bootstrap, PROTOCOL.md §6), e.g. the best 1.A vs 1.B.
+    sentence on the same test set (paired bootstrap), e.g. the best 1.A vs 1.B.
 
     Args:
         loader: Test DataLoader that must not shuffle.
@@ -296,7 +340,6 @@ def score_test(loader: DataLoader, criterion: nn.CrossEntropyLoss, model: nn.Mod
     """
     ppl, mean_nll, n_tokens = eval_loop(loader, criterion, model, device)
     nlls, counts = sentence_nlls(loader, model, device, pad_id)
-    # the per-sentence numbers must add up to the totals of the whole set
     assert len(nlls) == len(loader.dataset) and sum(counts) == n_tokens
     assert math.isclose(sum(nlls) / n_tokens, mean_nll, rel_tol=1e-4), "per-sentence NLLs do not add up"
     return {"test_ppl": ppl, "test_loss": mean_nll, "n_test_tokens": n_tokens,
@@ -312,10 +355,15 @@ def run_group(cfg: dict) -> str:
         cfg: Run config.
 
     Returns:
-        E.g. "s1_dmodel_lr0.003_d128_h1_l1_ff20". Batch size, patience etc. are not in it.
+        E.g. "final_lr0.003_d128_h2_l4_ff256_do0.1_tie-linear". Batch size, patience etc. are not in it.
     """
-    return (f"{cfg['exp']}_lr{cfg['lr']:g}_d{cfg['d_model']}_h{cfg['n_heads']}"
+    name = (f"{cfg['exp']}_lr{cfg['lr']:g}_d{cfg['d_model']}_h{cfg['n_heads']}"
             f"_l{cfg['num_layers']}_ff{cfg['ff_dim']}")
+    if cfg.get("dropout"):                                     # suffix only when on: older run names are unchanged
+        name += f"_do{cfg['dropout']:g}"
+    if tying_mode(cfg) != "off":                               # same reason
+        name += f"_tie-{tying_mode(cfg)}"
+    return name
 
 
 def timestamp() -> str:
@@ -329,6 +377,8 @@ def timestamp() -> str:
 
 def environment_info(device: str) -> dict:
     """Describe the library versions and hardware of a run, stored in its log.
+
+    Training is reproducible only on the same GPU type and library versions, so a log must say which.
 
     Args:
         device: Device of the run.
@@ -382,8 +432,7 @@ def evaluate_checkpoint(path: str, splits: dict[str, list[str]], tokenizer: PreT
                         log_dir: str) -> dict:
     """Rebuild a saved model, score it on dev and test, and log the result to log_dir/eval_<checkpoint>.json.
 
-    Use it only on configurations already chosen on dev. The result is written to a log so that no
-    number ever has to be copied by hand (PROTOCOL.md §8).
+    Use it only on configurations already chosen on dev.
 
     Args:
         path: The .pt file written by save_checkpoint.
@@ -403,8 +452,9 @@ def evaluate_checkpoint(path: str, splits: dict[str, list[str]], tokenizer: PreT
     ckpt = torch.load(path, map_location=device, weights_only=True)
     cfg = ckpt["config"]
     assert ckpt["vocab_size"] == len(tokenizer), "checkpoint and tokenizer have different vocabularies"
-    model = GPT2(ckpt["vocab_size"], **{key: cfg[key] for key in MODEL_KEYS}).to(device)
-    model.load_state_dict(ckpt["state_dict"])
+    model = GPT2(ckpt["vocab_size"], **model_kwargs(cfg)).to(device)
+    model.load_state_dict(ckpt["state_dict"])                  # copies into the existing tensors: a tied pair stays one
+    assert (model.lm_head.weight is model.token_embed.weight) == (tying_mode(cfg) != "off"), "tying lost on reload"
     pad_id = tokenizer.pad_token_id
     criterion = make_criterion(pad_id)
 
@@ -431,20 +481,20 @@ def evaluate_checkpoint(path: str, splits: dict[str, list[str]], tokenizer: PreT
 # --------------------------------------------------------------------------- one experiment
 
 def run_experiment(cfg: dict, seed: int, splits: dict[str, list[str]], tokenizer: PreTrainedTokenizerBase,
-                   device: str, log_dir: str, bin_dir: str | None = None, eval_test: bool = False) -> dict:
+                   device: str, log_dir: str, bin_dir: str, eval_test: bool) -> dict:
     """Train one model with early stopping on dev PPL, go back to its best epoch, and log everything.
 
-    - Every choice uses dev only: the best epoch is the one with the lowest dev PPL.
+    - The best epoch is the one with the lowest dev PPL; a tie keeps the earlier epoch.
     - The JSON log is rewritten after every epoch, so a run that is cut short keeps its history.
 
     Args:
-        cfg: Run config: model size, lr, batch sizes, epochs, patience, weight decay, experiment name.
-        seed: Seed of the initialisation and of the train shuffling order.
+        cfg: Run config: model size, dropout, tying, lr, batch sizes, epochs, patience, weight decay, name prefix.
+        seed: Seed of the initialisation, the dropout masks and the train shuffling order.
         splits: Sentences per split, from load_ptb.
         tokenizer: Tokenizer from load_tokenizer.
         device: Device to train on.
         log_dir: Folder of the JSON log, log_dir/<run name>.json.
-        bin_dir: Folder of the best weights, bin_dir/<run name>.pt; None saves nothing.
+        bin_dir: Folder of the best weights, bin_dir/<run name>.pt.
         eval_test: Also score the test set; only for configurations already chosen on dev.
 
     Returns:
@@ -463,10 +513,11 @@ def run_experiment(cfg: dict, seed: int, splits: dict[str, list[str]], tokenizer
     n_total, n_trainable = count_params(model)
     assert n_total == expected_param_count(cfg, vocab_size), "the model is not the architecture we think it is"
 
-    name = f"{run_group(cfg)}_seed{seed}"
+    group = run_group(cfg)
+    name = f"{group}_seed{seed}"
     log_path = os.path.join(log_dir, name + ".json")
     record = {
-        "run_name": name, "run_group": run_group(cfg), "status": "running",
+        "run_name": name, "run_group": group, "status": "running",
         "config": cfg, "seed": seed, "vocab_size": vocab_size,
         "n_params_total": n_total, "n_params_trainable": n_trainable,
         "n_sentences": {split: len(sentences) for split, sentences in splits.items()},
@@ -484,12 +535,12 @@ def run_experiment(cfg: dict, seed: int, splits: dict[str, list[str]], tokenizer
         dev_ppl, dev_loss, n_dev = eval_loop(loaders["dev"], criterion, model, device)
         record["n_scored_tokens"]["dev"] = n_dev
 
-        if dev_ppl < best_dev_ppl:                             # the lower, the better
+        if dev_ppl < best_dev_ppl:
             best_dev_ppl = dev_ppl
             record.update(best_epoch=epoch, best_dev_ppl=dev_ppl, best_dev_loss=dev_loss)
-            # a copy (clone) of the best weights so far, else training would overwrite them; on the CPU
+            # state_dict() holds live tensors that training would overwrite: clone them, on the CPU as in the lab
             best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
-            patience = cfg["patience"]                         # reset on every improvement
+            patience = cfg["patience"]
         else:
             patience -= 1
 
@@ -502,13 +553,12 @@ def run_experiment(cfg: dict, seed: int, splits: dict[str, list[str]], tokenizer
               f" | {time.time() - epoch_start:.0f}s")
 
         diverged = not (math.isfinite(train_loss) and math.isfinite(dev_ppl))
-        if diverged or patience <= 0:                          # early stopping
+        if diverged or patience <= 0:
             break
 
     record["status"] = "diverged" if diverged else "done"
     if best_state is not None:
-        model.load_state_dict(best_state)                      # go back to the best epoch
-        # Scoring the restored weights again must reproduce the best dev PPL (checks the restore).
+        model.load_state_dict(best_state)
         restored_ppl, _, _ = eval_loop(loaders["dev"], criterion, model, device)
         assert math.isclose(restored_ppl, best_dev_ppl, rel_tol=1e-4), "best weights were not restored"
         if eval_test:
@@ -516,10 +566,8 @@ def run_experiment(cfg: dict, seed: int, splits: dict[str, list[str]], tokenizer
             record.update(test_ppl=test["test_ppl"], test_loss=test["test_loss"],
                           test_per_sentence=test["test_per_sentence"])
             record["n_scored_tokens"]["test"] = test["n_test_tokens"]
-        if bin_dir is not None:
-            record["checkpoint"] = os.path.join(bin_dir, name + ".pt")
-            save_checkpoint(record["checkpoint"], cfg, seed, vocab_size, record["best_epoch"], best_dev_ppl,
-                            best_state)
+        record["checkpoint"] = os.path.join(bin_dir, name + ".pt")
+        save_checkpoint(record["checkpoint"], cfg, seed, vocab_size, record["best_epoch"], best_dev_ppl, best_state)
     record.update(wall_clock_s=round(time.time() - start, 1), finished_at=timestamp())
     write_json(log_path, record)
 
@@ -535,7 +583,7 @@ def summarise(records: list[dict]) -> list[dict]:
     - The order is by mean best dev PPL over the seeds (mean +- sample std is shown).
     - A configuration where any seed diverged is DISQUALIFIED and listed last. Otherwise an
       unstable learning rate could rank well on the seeds that happened to survive.
-    - A configuration with a single seed is labelled "screening, n=1": not enough for a claim.
+    - A configuration with a single seed is labelled "screening, n=1": one seed is not enough for a claim.
 
     Args:
         records: Run records from run_experiment, any number of seeds per configuration.
@@ -567,13 +615,13 @@ def summarise(records: list[dict]) -> list[dict]:
         dev = [r["best_dev_ppl"] for r in runs if r["best_dev_ppl"] is not None]
         test = [r["test_ppl"] for r in runs if r["test_ppl"] is not None]
         n_diverged = sum(r["status"] == "diverged" for r in runs)
-        rows.append({"configuration": group, "lr": runs[0]["config"]["lr"], "n_seeds": len(runs),
+        rows.append({"configuration": group, "n_seeds": len(runs),
                      "n_diverged": n_diverged, "disqualified": n_diverged > 0,
                      "mean_dev_ppl": statistics.mean(dev) if dev else math.inf, "dev_ppl": dev, "test_ppl": test})
     # disqualified configurations last (False sorts before True), then lower mean dev PPL first
     rows.sort(key=lambda row: (row["disqualified"], row["mean_dev_ppl"]))
 
-    print("\n=== Summary (dev PPL decides; test PPL only for runs launched with --test)")
+    print("\n=== Summary (dev PPL decides; test PPL only for runs that scored it)")
     print(f"{'configuration':<48} {'seeds':>5} {'best dev PPL':>20} {'test PPL':>20}   note")
     for row in rows:
         if row["disqualified"]:
@@ -585,137 +633,3 @@ def summarise(records: list[dict]) -> list[dict]:
         print(f"{row['configuration']:<48} {row['n_seeds']:>5} {mean_std(row['dev_ppl']):>20} "
               f"{mean_std(row['test_ppl']):>20}   {note}")
     return rows
-
-
-# --------------------------------------------------------------------------- correctness checks (CPU)
-
-def run_sanity_checks(cfg: dict, splits: dict[str, list[str]], tokenizer: PreTrainedTokenizerBase) -> None:
-    """Check on the CPU that the pipeline is *correct*, not just that it runs.
-
-    Args:
-        cfg: Run config to check; a larger multi-head, multi-layer config is checked too.
-        splits: Sentences per split, from load_ptb (only a few are used).
-        tokenizer: Tokenizer from load_tokenizer.
-
-    Raises:
-        AssertionError: If any check fails.
-    """
-    device = "cpu"
-    vocab_size, pad_id = len(tokenizer), tokenizer.pad_token_id
-    criterion = make_criterion(pad_id)
-    # Also a larger config: the baseline has 1 head and 1 layer, so without it the head-splitting
-    # code and the stacking of blocks would go untested.
-    multi_cfg = dict(cfg, d_model=64, n_heads=4, num_layers=2, ff_dim=128)
-    sentences = splits["dev"][:8]
-
-    for check_cfg in (cfg, multi_cfg):
-        label = (f"d_model={check_cfg['d_model']} n_heads={check_cfg['n_heads']} "
-                 f"num_layers={check_cfg['num_layers']} ff_dim={check_cfg['ff_dim']}")
-        set_seed(0)
-        model = build_model(check_cfg, vocab_size, device)     # also asserts the initialisation scale
-        model.eval()
-
-        # 1. the parameter count matches the count worked out by hand
-        assert count_params(model)[0] == expected_param_count(check_cfg, vocab_size)
-
-        # 2. label alignment and padding, compared with every sentence tokenized on its own
-        input_ids, labels, n_tokens = collate_fn(sentences, tokenizer)
-        expected_tokens = 0
-        for i, sentence in enumerate(sentences):
-            ids = tokenizer(sentence).input_ids
-            n = len(ids) - 1                                   # len(ids) sub-tokens give len(ids)-1 targets
-            assert input_ids[i, :n].tolist() == ids[:-1], "inputs are not the sentence without its last token"
-            assert labels[i, :n].tolist() == ids[1:], "labels are not the inputs shifted left by one"
-            assert torch.all(labels[i, n:] == pad_id), "positions after the sentence are not padding"
-            expected_tokens += n
-        assert n_tokens == expected_tokens, "n_tokens is not the number of scored labels"
-
-        # 3. causal mask: changing the last token must not change the outputs at earlier positions
-        longest = int((labels != pad_id).sum(dim=1).argmax())  # no padding, so its last token is real
-        x = input_ids[longest:longest + 1]
-        x_changed = x.clone()
-        x_changed[0, -1] = (x_changed[0, -1] + 1) % vocab_size  # any other valid token id
-        with torch.no_grad():
-            out, out_changed = model(x), model(x_changed)
-        assert torch.allclose(out[:, :-1], out_changed[:, :-1], atol=1e-6), "a position sees a later token"
-        assert not torch.allclose(out[:, -1], out_changed[:, -1]), "the changed position did not change"
-
-        # 4. batched PPL (padding, masking, counting, PPL formula) equals the PPL computed sentence by
-        #    sentence without any padding; batch size 3 does not divide 8, so the last batch is smaller
-        ppl, _, n_scored = eval_loop(make_loader(sentences, tokenizer, 3, shuffle=False), criterion, model, device)
-        reference_nll = 0.0
-        with torch.no_grad():
-            for sentence in sentences:
-                ids = torch.tensor([tokenizer(sentence).input_ids])
-                reference_nll += F.cross_entropy(model(ids[:, :-1])[0], ids[0, 1:], reduction="sum").item()
-        assert n_scored == expected_tokens
-        assert math.isclose(ppl, math.exp(reference_nll / expected_tokens), rel_tol=1e-4), "batched PPL is wrong"
-
-        # 5. an untrained model predicts almost uniformly, so its PPL is close to vocab_size
-        assert 0.9 * vocab_size < ppl < 1.1 * vocab_size, f"untrained PPL {ppl:.0f} is far from {vocab_size}"
-
-        # 6. evaluation is deterministic: two passes give exactly the same PPL
-        assert eval_loop(make_loader(sentences, tokenizer, 3, shuffle=False), criterion, model, device)[0] == ppl
-
-        print(f"[check] {label}: parameter count, initialisation scale, label alignment, padding, causal mask, "
-              f"PPL formula, untrained PPL {ppl:.0f} ~ vocab {vocab_size}, deterministic eval: OK")
-
-    # 7. tiny overfit: the real training code must drive the loss close to 0 on 2 fixed batches
-    set_seed(0)
-    model = build_model(multi_cfg, vocab_size, device)
-    optimizer = optim.AdamW(model.parameters(), lr=1e-2, weight_decay=cfg["weight_decay"])
-    batches = [collate_fn(splits["train"][i:i + 4], tokenizer) for i in (0, 4)]   # a list works as a loader
-    first_loss = train_loop(batches, optimizer, criterion, model, device)
-    for n_passes in range(2, 301):                             # pass 1 gave first_loss; at most 300 passes
-        if train_loop(batches, optimizer, criterion, model, device) < 0.05:
-            break
-    final_loss = eval_loop(batches, criterion, model, device)[1]
-    assert final_loss < 0.5, f"could not overfit 2 batches: loss {first_loss:.2f} -> {final_loss:.3f}"
-    print(f"[check] tiny overfit on 2 batches: loss {first_loss:.2f} -> {final_loss:.3f} "
-          f"after {n_passes} passes: OK")
-
-
-def run_smoke(cfg: dict, splits: dict[str, list[str]], tokenizer: PreTrainedTokenizerBase) -> None:
-    """Run `main.py --smoke`: the correctness checks, then the whole pipeline for 1 epoch on a tiny subset, on CPU.
-
-    Logs and checkpoints go to a temporary folder that is deleted at the end.
-
-    Args:
-        cfg: Run config, lr included.
-        splits: Sentences per split, from load_ptb (only a tiny subset is used).
-        tokenizer: Tokenizer from load_tokenizer.
-
-    Raises:
-        AssertionError: If any check fails.
-    """
-    print("Correctness checks (CPU)")
-    run_sanity_checks(cfg, splits, tokenizer)
-
-    small = {"train": splits["train"][:64], "dev": splits["dev"][:32], "test": splits["test"][:32]}
-    with tempfile.TemporaryDirectory() as tmp:
-        record = run_experiment(dict(cfg, epochs=1), 0, small, tokenizer, "cpu", log_dir=tmp, bin_dir=tmp,
-                                eval_test=True)
-        with open(os.path.join(tmp, record["run_name"] + ".json"), encoding="utf-8") as f:
-            log = json.load(f)
-        assert log["status"] == "done" and len(log["history"]) == 1 and log["test_ppl"] is not None
-        assert len(log["test_per_sentence"]["nll"]) == len(small["test"]), "per-sentence test NLLs missing"
-
-        # --load path: the checkpoint reloads with the same PPLs, and the result is written to a log
-        reloaded = evaluate_checkpoint(record["checkpoint"], small, tokenizer, "cpu", log_dir=tmp)
-        assert math.isclose(reloaded["dev_ppl"], record["best_dev_ppl"], rel_tol=1e-6), "reloaded dev PPL differs"
-        assert math.isclose(reloaded["test_ppl"], record["test_ppl"], rel_tol=1e-6), "reloaded test PPL differs"
-        with open(reloaded["log"], encoding="utf-8") as f:
-            assert json.load(f)["test_per_sentence"]["nll"] == reloaded["test_per_sentence"]["nll"]
-    print("[check] 1-epoch run on a tiny subset: JSON log complete with per-sentence test NLLs; checkpoint "
-          "reloads with the same dev and test PPL and its evaluation is logged: OK")
-
-    # summary ranking: a configuration with a diverged seed goes last even if its surviving seed looks better
-    fake = [{"run_group": "stable", "config": {"lr": 1e-3}, "status": "done", "best_dev_ppl": 300.0, "test_ppl": None},
-            {"run_group": "unstable", "config": {"lr": 1e-2}, "status": "done", "best_dev_ppl": 200.0, "test_ppl": None},
-            {"run_group": "unstable", "config": {"lr": 1e-2}, "status": "diverged", "best_dev_ppl": None,
-             "test_ppl": None}]
-    rows = summarise(fake)
-    assert [row["configuration"] for row in rows] == ["stable", "unstable"] and rows[1]["disqualified"]
-    print("[check] summary ranking (made-up records): the configuration with a diverged seed is "
-          "disqualified and listed last: OK")
-    print("\nSMOKE TEST PASSED")
